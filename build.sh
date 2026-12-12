@@ -1,9 +1,16 @@
 #!/bin/sh
 set -eu
-cd FolderVault
+# التعامل مع تنفيذ الملف من جذر المستودع أو من مجلد FolderVault
+if [ -d FolderVault ]; then
+    cd FolderVault
+fi
 MIN_SDK=26
 TARGET_SDK=35
-ANDROID_JAR="$HOME/android-sdk/platforms/android-36/android.jar"
+# استخدام ANDROID_HOME أو المسار الافتراضي
+if [ -z "$ANDROID_HOME" ]; then
+    ANDROID_HOME="$HOME/android-sdk"
+fi
+ANDROID_JAR="$ANDROID_HOME/platforms/android-36/android.jar"
 VERSION_CODE=1
 VERSION_NAME=1.0
 rm -rf build && mkdir -p build/classes build/dex build/gen
