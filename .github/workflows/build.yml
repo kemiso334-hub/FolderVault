@@ -24,7 +24,6 @@ jobs:
         uses: android-actions/setup-android@v3
         with:
           api-level: 34
-          ndk-version: r26d
           cmdline-tools-version: latest
           accept-android-sdk-licenses: true
 
