@@ -22,40 +22,32 @@ jobs:
 
       - name: Set up Android SDK
         run: |
-          # Install Android SDK using cmdline-tools (modern approach)
-          ANDROID_SDK_ROOT="${{ runner.temp }}/android-sdk"
-          mkdir -p "$ANDROID_SDK_ROOT/cmdline-tools"
-          
-          # Download latest cmdline-tools
-          cd "$ANDROID_SDK_ROOT/cmdline-tools"
-          curl -sSLo cmdline-tools.zip "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip"
-          unzip -q cmdline-tools.zip
+          set -e
+          # Install Android cmdline tools
+          mkdir -p /opt/android-sdk/cmdline-tools
+          cd /opt/android-sdk/cmdline-tools
+          curl -sSLo tools.zip "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip"
+          unzip -q tools.zip
           mv cmdline-tools latest
-          rm cmdline-tools.zip
+          rm tools.zip
+          
+          # Accept licenses
+          yes | /opt/android-sdk/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null 2>&1 || true
+          
+          # Install packages
+          /opt/android-sdk/cmdline-tools/latest/bin/sdkmanager "platforms;android-36" "build-tools;36.0.0" "platform-tools" > /dev/null 2>&1
           
           # Add to PATH
-          export PATH="$ANDROID_SDK_ROOT/cmdline-tools/latest/bin:$ANDROID_SDK_ROOT/platform-tools:$PATH"
-          echo "$ANDROID_SDK_ROOT/cmdline-tools/latest/bin" >> $GITHUB_PATH
-          echo "$ANDROID_SDK_ROOT/platform-tools" >> $GITHUB_PATH
-          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT" >> $GITHUB_ENV
-          
-          # Find build tools and add to PATH
-          BUILD_TOOLS_DIR=$(find "$ANDROID_SDK_ROOT" -type d -name "build-tools" | head -1)
-          if [ -n "$BUILD_TOOLS_DIR" ]; then
-            echo "$BUILD_TOOLS_DIR" >> $GITHUB_PATH
-          fi
-          
-          # Accept licenses and install packages
-          yes | sdkmanager --licenses
-          sdkmanager "platforms;android-36" "build-tools;36.0.0" "platform-tools"
+          echo "/opt/android-sdk/cmdline-tools/latest/bin" >> $GITHUB_PATH
+          echo "/opt/android-sdk/platform-tools" >> $GITHUB_PATH
+          echo "/opt/android-sdk/build-tools/36.0.0" >> $GITHUB_PATH
+          echo "ANDROID_SDK_ROOT=/opt/android-sdk" >> $GITHUB_ENV
 
       - name: Make build script executable
         run: chmod +x build.sh
 
       - name: Build APK
         run: ./build.sh
-        env:
-          ANDROID_SDK_ROOT: ${{ env.ANDROID_SDK_ROOT }}
 
       - name: Verify APK
         run: |
