@@ -1,0 +1,25 @@
+# Build artifacts
+build/
+*.apk
+*.apk.idsig
+*.dex
+*.jar
+*.class
+
+# Test artifacts
+test-classes/
+test-work/
+perf-work/
+
+# IDE
+*.iml
+.idea/
+.vscode/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Backup
+*.backup*
+FolderVault.backup*
