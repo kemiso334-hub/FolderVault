@@ -22,7 +22,7 @@ import java.util.HashSet;
  */
 public final class VaultReader {
 
-    private static final int BUFFER_SIZE = 256 * 1024;
+    private static final int BUFFER_SIZE = 1024 * 1024; // 1MB للنسخ الكبيرة
     private static final long NOTIFY_INTERVAL_MS = 100;
 
     private VaultReader() {}
@@ -185,6 +185,102 @@ public final class VaultReader {
 
             return info;
 
+        } catch (java.io.EOFException eof) {
+            info.errorMessage = "النسخة ناقصة (انتهى الملف قبل الأوان)";
+            info.fullyValid = false;
+            return info;
+        } finally {
+            try { dis.close(); } catch (IOException ignored) {}
+        }
+    }
+
+    /**
+     * فهرسة سريعة بدون تحقق من المحتوى: تقرأ الرأس (مع التحقق من بصمة الرأس)
+     * وبيانات المجلدات والملفات الوصفية فقط، وتتخطى بيانات الملفات بـ skip
+     * دون أي حساب SHA-256. تُستخدم قبل اختيار ملفات الاستعادة بدل
+     * readAndVerify التي كانت تقرأ النسخة كاملة ببصمتين ثم تُقرأ ثانية
+     * للاستعادة (مضاعفة زمن النسخ الكبيرة).
+     * الناتج: headerValid=true و overallValid=false و fullyValid=true
+     * بمعنى "الفهرس سليم"؛ سلامة المحتوى تُتحقق أثناء restoreSelected.
+     */
+    public static VaultInfo readIndex(InputStream rawIn,
+                                      ProgressListener listener) throws IOException {
+        VaultInfo info = new VaultInfo();
+        if (rawIn == null) {
+            info.errorMessage = "تدفق القراءة فارغ";
+            return info;
+        }
+        DataInputStream dis = new DataInputStream(new BufferedInputStream(rawIn, BUFFER_SIZE));
+        long scannedBytes = 0;
+        long lastNotifyMs = 0;
+        try {
+            byte[] header = readExactly(dis, VaultFormat.HEADER_TOTAL_SIZE);
+            DataInputStream headerDis = new DataInputStream(new java.io.ByteArrayInputStream(header));
+            byte[] magic = new byte[4];
+            headerDis.readFully(magic);
+            if (!java.util.Arrays.equals(magic, VaultFormat.MAGIC)) {
+                info.errorMessage = "ملف نسخة احتياطية غير صالح (علامة التعريف غير مطابقة)";
+                return info;
+            }
+            info.formatVersion = headerDis.readInt();
+            if (info.formatVersion < 1 || info.formatVersion > VaultFormat.FORMAT_VERSION) {
+                info.errorMessage = "إصدار الصيغة غير مدعوم: " + info.formatVersion + " (التطبيق يدعم حتى الإصدار " + VaultFormat.FORMAT_VERSION + ")";
+                return info;
+            }
+            info.creationTime = headerDis.readLong();
+            info.folderCount = headerDis.readInt();
+            info.fileCount = headerDis.readInt();
+            info.originalTotalSize = headerDis.readLong();
+            byte[] storedHeaderHash = new byte[VaultFormat.SHA256_SIZE];
+            headerDis.readFully(storedHeaderHash);
+            MessageDigest headerMd;
+            try {
+                headerMd = MessageDigest.getInstance("SHA-256");
+            } catch (NoSuchAlgorithmException e) {
+                throw new IOException("SHA-256 غير مدعوم", e);
+            }
+            byte[] headerFixed = new byte[32];
+            System.arraycopy(header, 0, headerFixed, 0, 32);
+            info.headerValid = java.util.Arrays.equals(headerMd.digest(headerFixed), storedHeaderHash);
+            if (!info.headerValid) {
+                info.errorMessage = "رأس النسخة تالف (تجزئة الرأس غير مطابقة)";
+                return info;
+            }
+            scannedBytes += VaultFormat.HEADER_TOTAL_SIZE;
+
+            for (int i = 0; i < info.folderCount; i++) {
+                VaultEntry e = readPathEntry(dis);
+                e.isFolder = true;
+                info.entries.add(e);
+            }
+
+            for (int i = 0; i < info.fileCount; i++) {
+                VaultEntry e = readPathEntry(dis);
+                e.isFolder = false;
+                e.size = dis.readLong();
+                byte[] storedSha = new byte[VaultFormat.SHA256_SIZE];
+                dis.readFully(storedSha);
+                e.sha256 = storedSha;
+                e.modifiedTime = dis.readLong();
+                info.entries.add(e);
+                // تخطي المحتوى دون قراءة فعلية للحساب: skip على التدفق المخزن
+                skipFully(dis, e.size);
+                scannedBytes += e.size;
+                if (listener != null) {
+                    long now = System.currentTimeMillis();
+                    if (now - lastNotifyMs >= NOTIFY_INTERVAL_MS) {
+                        listener.onProgress(scannedBytes, info.originalTotalSize, e.relativePath);
+                        lastNotifyMs = now;
+                    }
+                }
+            }
+
+            info.overallValid = false; // لم تُتحقق بعد؛ تتحقق أثناء الاستعادة
+            info.fullyValid = true;    // الفهرس سليم وقابل للعرض والاختيار
+            if (listener != null) {
+                listener.onProgress(scannedBytes, info.originalTotalSize, "اكتملت الفهرسة");
+            }
+            return info;
         } catch (java.io.EOFException eof) {
             info.errorMessage = "النسخة ناقصة (انتهى الملف قبل الأوان)";
             info.fullyValid = false;

@@ -612,7 +612,7 @@ public class MainActivity extends Activity {
             String error;
             @Override protected VaultReader.VaultInfo doInBackground(Void... params) {
                 try {
-                    return vaultManager.verifyVaultUri(vaultUri, new VaultReader.ProgressListener() {
+                    return vaultManager.readIndexUri(vaultUri, new VaultReader.ProgressListener() {
                         @Override
                         public void onProgress(final long doneBytes, final long totalBytes, final String currentFile) {
                             runOnUiThread(new Runnable() {

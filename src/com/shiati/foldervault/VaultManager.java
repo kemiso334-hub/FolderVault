@@ -35,6 +35,10 @@ public class VaultManager {
     public final Activity activity;
     private final ContentResolver resolver;
 
+    // ذاكرة تخزين مجلدات SAF أثناء الاستعادة: تجنب إعادة مسح أبناء كل مجلد
+    // لكل ملف (كانت تكلّف استعلاماً كاملاً لكل مكوّن مسار في كل ملف)
+    private final java.util.HashMap<String, Uri> dirUriCache = new java.util.HashMap<String, Uri>();
+
     // حالة النسخة الحالية التي تُبنى
     public ArrayList<VaultEntry> selectedEntries = new ArrayList<VaultEntry>();
     public ArrayList<Uri> selectedFolderUris = new ArrayList<Uri>(); // tree URIs للمجلدات المختارة
@@ -200,8 +204,9 @@ public class VaultManager {
             if (out == null) {
                 throw new IOException("لا يمكن فتح مخرج الكتابة لـ " + outputUri);
             }
-            // التحقق من صلاحية URIs أولاً
-            validateSourceUris(selectedEntries);
+            // (حُذف فحص validateSourceUris المسبق: كان يفتح ويغلق كل ملف مرة
+            // إضافية قبل نسخه؛ الكاتب يفشل فوراً عند أي ملف غير مقروء ويحذف
+            // النسخة الجزئية، فلا حاجة لتمرير فتح/إغلاق كامل قبل البدء)
             checkCancelled();
 
             // التأكد من وجود hashes لكل الملفات
@@ -280,6 +285,35 @@ public class VaultManager {
         }
     }
 
+    /** فهرسة سريعة لنسخة موجودة (بدون تحقق محتوى) لعرضها واختيار ملفاتها قبل الاستعادة. */
+    public VaultReader.VaultInfo readIndexUri(Uri vaultUri, VaultReader.ProgressListener listener)
+            throws IOException {
+        VaultReader.ProgressListener cancelListener = new VaultReader.ProgressListener() {
+            @Override
+            public void onProgress(long doneBytes, long totalBytes, String currentFile) {
+                checkCancelled();
+                if (listener != null) {
+                    listener.onProgress(doneBytes, totalBytes, currentFile);
+                }
+            }
+        };
+        InputStream in = null;
+        try {
+            in = resolver.openInputStream(vaultUri);
+            if (in == null) {
+                VaultReader.VaultInfo info = new VaultReader.VaultInfo();
+                info.errorMessage = "لا يمكن فتح الملف";
+                return info;
+            }
+            checkCancelled();
+            return VaultReader.readIndex(in, cancelListener);
+        } finally {
+            if (in != null) {
+                try { in.close(); } catch (IOException ignored) {}
+            }
+        }
+    }
+
     // ==================== الاستعادة ====================
 
     /** فتح منتقي لاختيار جذر الاستعادة (المجلد الذي ستُستعاد الملفات فيه). */
@@ -324,9 +358,10 @@ public class VaultManager {
         InputStream in = null;
         try {
             MessageDigest md = MessageDigest.getInstance("SHA-256");
-            in = resolver.openInputStream(uri);
-            if (in == null) throw new IOException("لا يمكن فتح: " + uri);
-            byte[] buffer = new byte[64 * 1024];
+            InputStream rawIn = resolver.openInputStream(uri);
+            if (rawIn == null) throw new IOException("لا يمكن فتح: " + uri);
+            in = new java.io.BufferedInputStream(rawIn, 1024 * 1024);
+            byte[] buffer = new byte[1024 * 1024];
             int n;
             while ((n = in.read(buffer)) > 0) {
                 if (manager != null) manager.checkCancelled();
@@ -459,6 +494,7 @@ public class VaultManager {
 
         @Override
         protected Boolean doInBackground(Void... params) {
+            dirUriCache.clear();
             InputStream vaultIn = null;
             try {
                 // تمريرة واحدة: فتح النسخة مرة واحدة واستعادة كل الملفات المختارة أثناء المرور
@@ -569,6 +605,9 @@ public class VaultManager {
     }
 
     private Uri findOrCreateDirectory(Uri parentTreeUri, String parentDocId, String dirName) throws IOException {
+        String cacheKey = parentDocId + "\n" + dirName;
+        Uri cached = dirUriCache.get(cacheKey);
+        if (cached != null) return cached;
         // البحث عن مجلد موجود بنفس الاسم
         Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(parentTreeUri, parentDocId);
         Cursor c = null;
@@ -582,7 +621,9 @@ public class VaultManager {
                     String name = c.getString(2);
                     if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime) && dirName.equals(name)) {
                         String docId = c.getString(0);
-                        return DocumentsContract.buildDocumentUriUsingTree(parentTreeUri, docId);
+                        Uri found = DocumentsContract.buildDocumentUriUsingTree(parentTreeUri, docId);
+                        dirUriCache.put(cacheKey, found);
+                        return found;
                     }
                 }
                 c.close();
@@ -594,7 +635,9 @@ public class VaultManager {
         // إنشاء مجلد جديد تحت parentDocId الحالي
         try {
             Uri parentDocUri = DocumentsContract.buildDocumentUriUsingTree(parentTreeUri, parentDocId);
-            return DocumentsContract.createDocument(resolver, parentDocUri, DocumentsContract.Document.MIME_TYPE_DIR, dirName);
+            Uri created = DocumentsContract.createDocument(resolver, parentDocUri, DocumentsContract.Document.MIME_TYPE_DIR, dirName);
+            if (created != null) dirUriCache.put(cacheKey, created);
+            return created;
         } catch (Exception e) {
             Log.w(TAG, "فشل إنشاء مجلد: " + dirName, e);
             return null;

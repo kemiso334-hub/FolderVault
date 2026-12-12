@@ -3,6 +3,7 @@ package com.shiati.foldervault;
 import android.content.ContentResolver;
 import android.net.Uri;
 
+import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
@@ -22,7 +23,7 @@ import java.util.ArrayList;
  */
 public final class VaultWriter {
 
-    private static final int BUFFER_SIZE = 256 * 1024; // 256 كيلو بايت
+    private static final int BUFFER_SIZE = 1024 * 1024; // 1MB للنسخ الكبيرة
     private static final long NOTIFY_INTERVAL_MS = 100; // خنق تحديثات الواجهة
 
     private VaultWriter() {}
@@ -91,10 +92,11 @@ public final class VaultWriter {
             }
             InputStream in = null;
             try {
-                in = resolver.openInputStream(e.sourceUri);
-                if (in == null) {
+                InputStream rawIn = resolver.openInputStream(e.sourceUri);
+                if (rawIn == null) {
                     throw new IOException("لا يمكن فتح تدفق القراءة للملف: " + e.relativePath);
                 }
+                in = new BufferedInputStream(rawIn, BUFFER_SIZE);
                 long remaining = e.size;
                 while (remaining > 0) {
                     int toRead = (int) Math.min(BUFFER_SIZE, remaining);
