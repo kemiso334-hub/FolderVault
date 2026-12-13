@@ -499,6 +499,9 @@ public class TransferActivity extends Activity {
                 Socket socket = null;
                 try {
                     socket = new Socket();
+                    socket.setTcpNoDelay(true);
+                    socket.setSendBufferSize(4 * 1024 * 1024);
+                    socket.setReceiveBufferSize(4 * 1024 * 1024);
                     socket.connect(new java.net.InetSocketAddress(ip, port), 15000);
                     activeSocket = socket;
                     DataInputStream din = new DataInputStream(socket.getInputStream());
@@ -514,7 +517,8 @@ public class TransferActivity extends Activity {
                     setStatus("متصل — جارٍ إرسال الملفات...");
                     showTransferProgress("إرسال الملفات");
                     TransferCrypto.SegmentedOutputStream cout =
-                            new TransferCrypto.SegmentedOutputStream(socket.getOutputStream(), session, opControl);
+                            new TransferCrypto.SegmentedOutputStream(
+                                    new java.io.BufferedOutputStream(socket.getOutputStream(), 1024 * 1024), session, opControl);
                     TransferCrypto.SegmentedInputStream cin =
                             new TransferCrypto.SegmentedInputStream(socket.getInputStream(), session, opControl);
                     DataOutputStream sdout = new DataOutputStream(cout);
@@ -524,7 +528,7 @@ public class TransferActivity extends Activity {
                                 @Override public InputStream open(TransferProtocol.TransferEntry e) throws IOException {
                                     InputStream in = getContentResolver().openInputStream((Uri) e.source);
                                     if (in == null) throw new IOException("لا يمكن فتح مصدر الملف: " + e.path);
-                                    return in;
+                                    return new java.io.BufferedInputStream(in, 1024 * 1024);
                                 }
                             }, opControl, progressListener());
                     hideTransferProgress();
@@ -574,6 +578,9 @@ public class TransferActivity extends Activity {
                     });
                     setStatus("بانتظار اتصال المُرسِل...");
                     socket = server.accept();
+                    socket.setTcpNoDelay(true);
+                    socket.setSendBufferSize(4 * 1024 * 1024);
+                    socket.setReceiveBufferSize(4 * 1024 * 1024);
                     activeSocket = socket;
                     DataInputStream din = new DataInputStream(socket.getInputStream());
                     DataOutputStream dout = new DataOutputStream(socket.getOutputStream());
@@ -587,7 +594,8 @@ public class TransferActivity extends Activity {
                     TransferCrypto.SegmentedInputStream cin =
                             new TransferCrypto.SegmentedInputStream(socket.getInputStream(), session, opControl);
                     TransferCrypto.SegmentedOutputStream cout =
-                            new TransferCrypto.SegmentedOutputStream(socket.getOutputStream(), session, opControl);
+                            new TransferCrypto.SegmentedOutputStream(
+                                    new java.io.BufferedOutputStream(socket.getOutputStream(), 1024 * 1024), session, opControl);
                     DataInputStream sdin = new DataInputStream(cin);
                     DataOutputStream sdout = new DataOutputStream(cout);
                     final ArrayList<TransferProtocol.TransferEntry> manifest = new ArrayList<TransferProtocol.TransferEntry>();
@@ -830,11 +838,9 @@ public class TransferActivity extends Activity {
         try {
             WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
             if (wm != null) {
-                int mode = 7; // WIFI_MODE_FULL_LOW_LATENCY (API 29+), fallback FULL
-                try {
-                    java.lang.reflect.Field f = WifiManager.class.getField("WIFI_MODE_FULL_LOW_LATENCY");
-                    mode = f.getInt(null);
-                } catch (Exception ignored) {}
+                int mode = android.os.Build.VERSION.SDK_INT >= 29
+                        ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                        : WifiManager.WIFI_MODE_FULL;
                 wifiLock = wm.createWifiLock(mode, "FolderVault:Transfer");
                 wifiLock.setReferenceCounted(false);
                 wifiLock.acquire();

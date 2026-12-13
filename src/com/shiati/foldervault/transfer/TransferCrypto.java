@@ -303,7 +303,7 @@ public final class TransferCrypto {
         private boolean eof = false;
 
         public SegmentedInputStream(InputStream raw, Session session, OperationControl control) {
-            this.raw = raw instanceof DataInputStream ? (DataInputStream) raw : new DataInputStream(new BufferedInputStream(raw, 256 * 1024));
+            this.raw = raw instanceof DataInputStream ? (DataInputStream) raw : new DataInputStream(new BufferedInputStream(raw, 1024 * 1024));
             this.key = session.key;
             this.baseNonce = session.baseNonce;
             this.sessionId = session.sessionId;

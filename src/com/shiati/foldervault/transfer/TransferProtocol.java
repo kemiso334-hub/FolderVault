@@ -1,6 +1,7 @@
 package com.shiati.foldervault.transfer;
 
 import java.io.ByteArrayInputStream;
+import java.io.BufferedOutputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
@@ -32,7 +33,7 @@ public final class TransferProtocol {
     static final int T_DONE = 6;
     static final int T_ERROR = 7;
 
-    private static final int CHUNK = 256 * 1024;
+    private static final int CHUNK = 1024 * 1024; // 1MB: يطابق مقاطع GCM ويقلل نداءات النظام
     private static final long NOTIFY_INTERVAL_MS = 100;
 
     /** إدخال نقل واحد (source يعبّئه النشاط: Uri/ملف؛ البروتوكول لا يهمه المصدر). */
@@ -337,7 +338,7 @@ public final class TransferProtocol {
             TransferEntry e = entries.get(idx);
 
             boolean skip = policy == 0 && sink.existsFinal(idx, e);
-            OutputStream out = sink.beginFile(idx, e, skip);
+            OutputStream out = new BufferedOutputStream(sink.beginFile(idx, e, skip), 1024 * 1024);
             MessageDigest md = newMd();
             long remaining = size;
             boolean streamOk = true;
