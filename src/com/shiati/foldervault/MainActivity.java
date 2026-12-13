@@ -794,18 +794,22 @@ public class MainActivity extends Activity {
                     new android.app.AlertDialog.Builder(MainActivity.this)
                             .setTitle("ملفات موجودة في الوجهة")
                             .setMessage("وجدنا " + collisions + " ملفاً بنفس أسماء ملفات النسخة في مجلد الاستعادة. ماذا تريد؟")
-                            .setItems(new String[]{"تخطي الموجود (موصى به)", "استبدال الموجود", "إلغاء الاستعادة"},
+                            .setPositiveButton("تخطّي الموجود واستئناف الناقص",
                                     new android.content.DialogInterface.OnClickListener() {
                                         @Override public void onClick(android.content.DialogInterface d, int which) {
-                                            if (which == 0) {
-                                                vaultManager.collisionPolicy = VaultManager.CollisionPolicy.SKIP_EXISTING;
-                                                startRestore(restoreRootUri);
-                                            } else if (which == 1) {
-                                                vaultManager.collisionPolicy = VaultManager.CollisionPolicy.OVERWRITE;
-                                                startRestore(restoreRootUri);
-                                            }
+                                            vaultManager.collisionPolicy = VaultManager.CollisionPolicy.SKIP_EXISTING;
+                                            startRestore(restoreRootUri);
                                         }
                                     })
+                            .setNeutralButton("استبدال الموجود",
+                                    new android.content.DialogInterface.OnClickListener() {
+                                        @Override public void onClick(android.content.DialogInterface d, int which) {
+                                            vaultManager.collisionPolicy = VaultManager.CollisionPolicy.OVERWRITE;
+                                            startRestore(restoreRootUri);
+                                        }
+                                    })
+                            .setNegativeButton("إلغاء الاستعادة", null)
+                            .setCancelable(false)
                             .show();
                 } else {
                     vaultManager.collisionPolicy = VaultManager.CollisionPolicy.SKIP_EXISTING;
