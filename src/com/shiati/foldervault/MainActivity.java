@@ -519,22 +519,55 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** حوار شريط تقدم أفقي حقيقي (نسبة مئوية) لكل العمليات. */
+    private ProgressDialog showBarDialog(String title, String message) {
+        ProgressDialog d = new ProgressDialog(this);
+        d.setTitle(title);
+        d.setMessage(message);
+        d.setProgressStyle(ProgressDialog.STYLE_HORIZONTAL);
+        d.setIndeterminate(true);
+        d.setMax(100);
+        d.setProgress(0);
+        d.setCancelable(false);
+        d.show();
+        return d;
+    }
+
+    /** تحديث الشريط + الرسالة من البايتات المنفذة/الكلية. على خيط الواجهة. */
+    private void setBarProgress(long doneBytes, long totalBytes, String currentFile) {
+        if (progressDialog == null) return;
+        if (totalBytes > 0) {
+            progressDialog.setIndeterminate(false);
+            long pct = (doneBytes * 100L) / totalBytes;
+            if (pct < 0) pct = 0;
+            if (pct > 100) pct = 100;
+            progressDialog.setProgress((int) pct);
+        }
+        setBarProgress(doneBytes, totalBytes, currentFile);
+    }
+
     // ==================== العمليات ====================
 
     private void createBackupToUri(final Uri outputUri) {
         progressOpStartMs = System.currentTimeMillis();
-        progressDialog = ProgressDialog.show(this, "جاري الإعداد", "حساب بصمات الملفات...", true, false);
-        new AsyncTask<Void, Void, Boolean>() {
+        progressDialog = showBarDialog("جاري الإعداد", "حساب بصمات الملفات...");
+        new AsyncTask<Void, Integer, Boolean>() {
             String error;
             @Override protected Boolean doInBackground(Void... params) {
                 try {
-                    // حساب SHA-256 لكل ملف
+                    // حساب SHA-256 لكل ملف مع عدّاد تقدم حقيقي
+                    int totalFiles = 0;
+                    for (final VaultEntry e : vaultManager.selectedEntries) {
+                        if (!e.isFolder) totalFiles++;
+                    }
+                    int processed = 0;
                     for (final VaultEntry e : vaultManager.selectedEntries) {
                         if (e.isFolder) continue;
                         if (e.sha256 == null && e.sourceUri != null) {
                             e.sha256 = VaultManager.computeSha256(vaultManager.activity.getContentResolver(), e.sourceUri);
-                            publishProgress();
                         }
+                        processed++;
+                        publishProgress(processed, totalFiles);
                     }
                     vaultManager.writeVaultToUri(outputUri, new VaultWriter.ProgressListener() {
                         @Override
@@ -542,7 +575,7 @@ public class MainActivity extends Activity {
                             runOnUiThread(new Runnable() {
                                 @Override public void run() {
                                     if (progressDialog != null)
-                                        progressDialog.setMessage(formatProgress(doneBytes, totalBytes, currentFile));
+                                        setBarProgress(doneBytes, totalBytes, currentFile);
                                 }
                             });
                         }
@@ -553,9 +586,18 @@ public class MainActivity extends Activity {
                     return false;
                 }
             }
-            @Override protected void onProgressUpdate(Void... values) {
-                if (progressDialog != null)
-                    progressDialog.setMessage("حساب بصمات الملفات...");
+            @Override protected void onProgressUpdate(Integer... values) {
+                if (progressDialog != null && values.length >= 2) {
+                    int done = values[0];
+                    int total = values[1];
+                    if (total > 0) {
+                        progressDialog.setIndeterminate(false);
+                        progressDialog.setMax(total);
+                        progressDialog.setProgress(done);
+                    }
+                    int pct = total > 0 ? (done * 100 / total) : 0;
+                    progressDialog.setMessage("حساب بصمات الملفات... " + done + " من " + total + " ملف (" + pct + "%)");
+                }
             }
             @Override protected void onPostExecute(Boolean success) {
                 if (progressDialog != null) { progressDialog.dismiss(); progressDialog = null; }
@@ -572,7 +614,7 @@ public class MainActivity extends Activity {
 
     private void verifyVault(final Uri vaultUri) {
         progressOpStartMs = System.currentTimeMillis();
-        progressDialog = ProgressDialog.show(this, "جاري التحقق", "قراءة وفحص النسخة...", true, false);
+        progressDialog = showBarDialog("جاري التحقق", "قراءة وفحص النسخة...");
         new AsyncTask<Void, Void, VaultReader.VaultInfo>() {
             String error;
             @Override protected VaultReader.VaultInfo doInBackground(Void... params) {
@@ -583,7 +625,7 @@ public class MainActivity extends Activity {
                             runOnUiThread(new Runnable() {
                                 @Override public void run() {
                                     if (progressDialog != null)
-                                        progressDialog.setMessage(formatProgress(doneBytes, totalBytes, currentFile));
+                                        setBarProgress(doneBytes, totalBytes, currentFile);
                                 }
                             });
                         }
@@ -607,7 +649,7 @@ public class MainActivity extends Activity {
 
     private void openVaultForRestore(final Uri vaultUri) {
         progressOpStartMs = System.currentTimeMillis();
-        progressDialog = ProgressDialog.show(this, "جاري فتح النسخة", "فهرسة المحتويات...", true, false);
+        progressDialog = showBarDialog("جاري فتح النسخة", "فهرسة المحتويات...");
         new AsyncTask<Void, Void, VaultReader.VaultInfo>() {
             String error;
             @Override protected VaultReader.VaultInfo doInBackground(Void... params) {
@@ -618,7 +660,7 @@ public class MainActivity extends Activity {
                             runOnUiThread(new Runnable() {
                                 @Override public void run() {
                                     if (progressDialog != null)
-                                        progressDialog.setMessage(formatProgress(doneBytes, totalBytes, currentFile));
+                                        setBarProgress(doneBytes, totalBytes, currentFile);
                                 }
                             });
                         }
@@ -642,7 +684,7 @@ public class MainActivity extends Activity {
 
     private void doRestore(final Uri restoreRootUri) {
         progressOpStartMs = System.currentTimeMillis();
-        progressDialog = ProgressDialog.show(this, "جاري الاستعادة", "كتابة الملفات...", true, false);
+        progressDialog = showBarDialog("جاري الاستعادة", "كتابة الملفات...");
         ArrayList<VaultEntry> restoreEntries = restoreInfo != null
                 ? restoreInfo.entries : new ArrayList<VaultEntry>();
         vaultManager.restoreVaultByUri(restoreVaultUri, restoreRootUri, restoreEntries, selectedRestoreIndices,
@@ -652,7 +694,7 @@ public class MainActivity extends Activity {
                         runOnUiThread(new Runnable() {
                             @Override public void run() {
                                 if (progressDialog != null)
-                                    progressDialog.setMessage(formatProgress(doneBytes, totalBytes, currentFile));
+                                    setBarProgress(doneBytes, totalBytes, currentFile);
                             }
                         });
                     }
