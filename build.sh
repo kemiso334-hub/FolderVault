@@ -11,8 +11,8 @@ if [ -z "$ANDROID_HOME" ]; then
     ANDROID_HOME="$HOME/android-sdk"
 fi
 ANDROID_JAR="$ANDROID_HOME/platforms/android-36/android.jar"
-VERSION_CODE=9
-VERSION_NAME=1.8
+VERSION_CODE=10
+VERSION_NAME=1.9
 rm -rf build && mkdir -p build/classes build/dex build/gen
 aapt2 compile --dir res -o build/res.zip
 aapt2 link -I "$ANDROID_JAR" --manifest AndroidManifest.xml --java build/gen --min-sdk-version "$MIN_SDK" --target-sdk-version "$TARGET_SDK" --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" -o build/base.apk build/res.zip
