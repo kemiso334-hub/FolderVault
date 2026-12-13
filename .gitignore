@@ -29,3 +29,4 @@ FolderVault.backup*
 *.keystore
 *.jks
 keystore.properties
+!libs/zxing-core-3.5.3.jar
