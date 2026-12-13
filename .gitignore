@@ -23,3 +23,9 @@ Thumbs.db
 # Backup
 *.backup*
 FolderVault.backup*
+
+# Signing keys (never commit)
+*.p12
+*.keystore
+*.jks
+keystore.properties

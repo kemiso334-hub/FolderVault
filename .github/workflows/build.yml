@@ -46,7 +46,25 @@ jobs:
       - name: Make build script executable
         run: chmod +x build.sh
 
+      - name: Prepare release signing keys (optional secrets)
+        env:
+          RELEASE_KEYSTORE_B64: ${{ secrets.FOLDERVAULT_RELEASE_KEYSTORE_B64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.FOLDERVAULT_RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.FOLDERVAULT_RELEASE_KEY_ALIAS }}
+        run: |
+          if [ -z "$RELEASE_KEYSTORE_B64" ]; then echo "No release secrets configured - debug build"; exit 0; fi
+          mkdir -p $HOME/.android/release-keys
+          printf '%s' "$RELEASE_KEYSTORE_B64" | base64 -d > $HOME/.android/release-keys/foldervault-release.p12
+          {
+            echo "storePassword=$RELEASE_STORE_PASSWORD"
+            echo "keyPassword=$RELEASE_STORE_PASSWORD"
+            echo "keyAlias=${RELEASE_KEY_ALIAS:-foldervault-release}"
+          } > $HOME/.android/release-keys/keystore.properties
+          echo "Release signing configured"
+
       - name: Build APK
+        env:
+          BUILD_AAB: "1"
         run: ./build.sh
 
       - name: Verify APK
@@ -61,11 +79,21 @@ jobs:
           path: build/com.shiati.foldervault.apk
           retention-days: 30
 
+      - name: Upload AAB as artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FolderVault-aab
+          path: build/com.shiati.foldervault.aab
+          retention-days: 30
+          if-no-files-found: ignore
+
       - name: Create Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
-          files: build/com.shiati.foldervault.apk
+          files: |
+            build/com.shiati.foldervault.apk
+            build/com.shiati.foldervault.aab
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -75,7 +103,9 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v1.1
-          files: build/com.shiati.foldervault.apk
+          files: |
+            build/com.shiati.foldervault.apk
+            build/com.shiati.foldervault.aab
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
