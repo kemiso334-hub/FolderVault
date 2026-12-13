@@ -11,15 +11,15 @@ if [ -z "$ANDROID_HOME" ]; then
     ANDROID_HOME="$HOME/android-sdk"
 fi
 ANDROID_JAR="$ANDROID_HOME/platforms/android-36/android.jar"
-VERSION_CODE=7
-VERSION_NAME=1.6
+VERSION_CODE=8
+VERSION_NAME=1.7
 rm -rf build && mkdir -p build/classes build/dex build/gen
 aapt2 compile --dir res -o build/res.zip
 aapt2 link -I "$ANDROID_JAR" --manifest AndroidManifest.xml --java build/gen --min-sdk-version "$MIN_SDK" --target-sdk-version "$TARGET_SDK" --version-code "$VERSION_CODE" --version-name "$VERSION_NAME" -o build/base.apk build/res.zip
 find src build/gen -name '*.java' > build/sources.txt
-javac -source 8 -target 8 -bootclasspath "$ANDROID_JAR" -Xlint:-options -d build/classes @build/sources.txt
+javac -source 8 -target 8 -bootclasspath "$ANDROID_JAR" -cp libs/zxing-core-3.5.3.jar -Xlint:-options -d build/classes @build/sources.txt
 jar cf build/classes.jar -C build/classes .
-d8 --min-api "$MIN_SDK" --lib "$ANDROID_JAR" --output build/dex build/classes.jar
+d8 --min-api "$MIN_SDK" --lib "$ANDROID_JAR" --output build/dex build/classes.jar libs/zxing-core-3.5.3.jar
 cp build/base.apk build/unsigned.apk
 for dex in build/dex/classes*.dex; do jar --update --file build/unsigned.apk -C build/dex "$(basename "$dex")"; done
 

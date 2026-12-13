@@ -194,6 +194,12 @@ public class MainActivity extends Activity {
         content.addView(button("تحقق من نسخة احتياطية", new View.OnClickListener() {
             @Override public void onClick(View v) { startVerifyPick(); }
         }));
+        content.addView(button("النقل المباشر بين جهازين", new View.OnClickListener() {
+            @Override public void onClick(View v) {
+                startActivity(new android.content.Intent(MainActivity.this,
+                        com.shiati.foldervault.transfer.TransferActivity.class));
+            }
+        }));
 
         separator();
 
@@ -533,6 +539,28 @@ public class MainActivity extends Activity {
         d.setMax(100);
         d.setProgress(0);
         d.setCancelable(false);
+        d.setButton(android.content.DialogInterface.BUTTON_NEGATIVE, "إلغاء العملية",
+                new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(android.content.DialogInterface dialog, int which) {
+                        vaultManager.cancelCurrentOperation();
+                    }
+                });
+        d.setButton(android.content.DialogInterface.BUTTON_NEUTRAL, "إيقاف مؤقت", (android.content.DialogInterface.OnClickListener) null);
+        d.setOnShowListener(new android.content.DialogInterface.OnShowListener() {
+            @Override public void onShow(android.content.DialogInterface dialog) {
+                android.widget.Button pauseBtn =
+                        ((android.app.AlertDialog) dialog).getButton(android.app.AlertDialog.BUTTON_NEUTRAL);
+                if (pauseBtn != null) {
+                    pauseBtn.setOnClickListener(new android.view.View.OnClickListener() {
+                        @Override public void onClick(android.view.View v) {
+                            boolean nowPaused = !vaultManager.opControl.isPaused();
+                            vaultManager.opControl.setPaused(nowPaused);
+                            pauseBtn.setText(nowPaused ? "استئناف" : "إيقاف مؤقت");
+                        }
+                    });
+                }
+            }
+        });
         d.show();
         return d;
     }

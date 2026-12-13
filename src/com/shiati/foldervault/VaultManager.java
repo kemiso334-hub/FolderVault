@@ -163,25 +163,24 @@ public class VaultManager {
     public ArrayList<VaultEntry> selectedEntries = new ArrayList<VaultEntry>();
     public ArrayList<Uri> selectedFolderUris = new ArrayList<Uri>(); // tree URIs للمجلدات المختارة
 
-    // دعم الإلغاء
-    private volatile boolean cancelled = false;
+    // تحكم مركزي بالإيقاف المؤقت/الإلغاء لكل العمليات (نسخ، تحقق، فهرسة، استعادة، مسح)
+    public final com.shiati.foldervault.transfer.OperationControl opControl =
+            new com.shiati.foldervault.transfer.OperationControl();
 
     public void cancelCurrentOperation() {
-        cancelled = true;
+        opControl.cancel();
     }
 
     public void resetCancellation() {
-        cancelled = false;
+        opControl.reset();
     }
 
     public boolean isCancelled() {
-        return cancelled;
+        return opControl.isCancelled();
     }
 
     private void checkCancelled() {
-        if (cancelled) {
-            throw new IllegalStateException("تم إلغاء العملية بواسطة المستخدم");
-        }
+        opControl.checkpoint();
     }
 
     public VaultManager(Activity activity) {
@@ -245,6 +244,7 @@ public class VaultManager {
                     null, null, null);
             if (c == null) return;
             while (c.moveToNext()) {
+                checkCancelled();
                 String childDocId = c.getString(0);
                 String displayName = c.getString(1);
                 String mimeType = c.getString(2);
