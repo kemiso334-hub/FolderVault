@@ -11,7 +11,13 @@ import android.graphics.Color;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.Uri;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.net.wifi.WifiManager;
+import android.net.wifi.WifiNetworkSpecifier;
+import android.os.Build;
+import android.os.Environment;
 import android.os.Bundle;
 import android.os.PowerManager;
 import android.provider.DocumentsContract;
@@ -35,6 +41,7 @@ import com.google.zxing.common.BitMatrix;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -81,6 +88,15 @@ public class TransferActivity extends Activity {
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
     private SafSink receiveSink;
+    private Network boundNetwork;
+    private WifiManager.LocalOnlyHotspotReservation localReservation;
+    private boolean pendingDirectReceive = false;
+    private String pendingDirectSsid;
+    private String pendingDirectPass;
+    private String pendingDirectIp = null;
+    private int pendingDirectPort = -1;
+    private byte[] pendingDirectSessionId;
+    private byte[] pendingDirectPub;
     private volatile boolean receiving = false;
 
     private static final int MODE_SEND = 1;
@@ -162,6 +178,9 @@ public class TransferActivity extends Activity {
         }));
         receiveBox.addView(bigButton("بدء الاستقبال", new View.OnClickListener() {
             @Override public void onClick(View v) { startReceive(); }
+        }));
+        receiveBox.addView(bigButton("استقبال عبر اتصال مباشر (نقطة اتصال)", new View.OnClickListener() {
+            @Override public void onClick(View v) { startReceiveDirect(); }
         }));
 
         root.addView(bigButton("إرسال", new View.OnClickListener() {
@@ -406,6 +425,38 @@ public class TransferActivity extends Activity {
         }
     }
 
+    /** تحويل URI مستند إلى مسار ملف عادي عند الإمكان (للقراءة المباشرة السريعة). */
+    private File resolvePlainPath(Uri uri) {
+        try {
+            String auth = uri.getAuthority();
+            if (auth != null && auth.contains("media")) {
+                Cursor c = null;
+                try {
+                    c = getContentResolver().query(uri,
+                            new String[]{android.provider.MediaStore.MediaColumns.DATA}, null, null, null);
+                    if (c != null && c.moveToFirst()) {
+                        String data = c.getString(0);
+                        if (data != null) return new File(data);
+                    }
+                } finally {
+                    if (c != null) { try { c.close(); } catch (Exception ignored) {} }
+                }
+                return null;
+            }
+            String docId = DocumentsContract.getDocumentId(uri);
+            int colon = docId.indexOf(':');
+            if (colon < 0) return null;
+            String vol = docId.substring(0, colon);
+            String rel = docId.substring(colon + 1);
+            File base = "primary".equals(vol)
+                    ? Environment.getExternalStorageDirectory()
+                    : new File("/storage/" + vol);
+            return rel.isEmpty() ? base : new File(base, rel);
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
     private String queryColumn(Uri uri, String column) {
         Cursor c = null;
         try {
@@ -469,6 +520,17 @@ public class TransferActivity extends Activity {
     }
 
     private void connectFromQrPayload(String payload) {
+        if (payload.startsWith("FV1D|")) {
+            try {
+                String[] parts = payload.split("\\|");
+                if (parts.length < 8) throw new IllegalArgumentException("qr");
+                connectDirect(parts[1], parts[2], parts[3], Integer.parseInt(parts[4]),
+                        TransferCrypto.fromBase64(parts[5]), TransferCrypto.fromBase64(parts[6]));
+            } catch (Exception e) {
+                Toast.makeText(this, "رمز QR غير صالح للاتصال المباشر", Toast.LENGTH_LONG).show();
+            }
+            return;
+        }
         try {
             // FV1|ip|port|sessionIdB64|pubB64|algId
             String[] parts = payload.split("\\|");
@@ -526,7 +588,15 @@ public class TransferActivity extends Activity {
                     TransferProtocol.Result r = TransferProtocol.send(sdout, sdin, new ArrayList<TransferProtocol.TransferEntry>(sendEntries),
                             new TransferProtocol.Source() {
                                 @Override public InputStream open(TransferProtocol.TransferEntry e) throws IOException {
-                                    InputStream in = getContentResolver().openInputStream((Uri) e.source);
+                                    Uri srcUri = (Uri) e.source;
+                                    // مسار مباشر أسرع عند توفر إذن كل الملفات (يتجاوز MediaProvider)
+                                    if (Build.VERSION.SDK_INT >= 30 && Environment.isExternalStorageManager()) {
+                                        File direct = resolvePlainPath(srcUri);
+                                        if (direct != null && direct.isFile()) {
+                                            return new java.io.BufferedInputStream(new FileInputStream(direct), 1024 * 1024);
+                                        }
+                                    }
+                                    InputStream in = getContentResolver().openInputStream(srcUri);
                                     if (in == null) throw new IOException("لا يمكن فتح مصدر الملف: " + e.path);
                                     return new java.io.BufferedInputStream(in, 1024 * 1024);
                                 }
@@ -540,6 +610,13 @@ public class TransferActivity extends Activity {
                     setStatus("فشل الإرسال: " + e.getMessage());
                 } finally {
                     closeSocketQuietly(socket);
+                    if (boundNetwork != null) {
+                        try {
+                            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+                            if (cm != null) cm.bindProcessToNetwork(null);
+                        } catch (Exception ignored) {}
+                        boundNetwork = null;
+                    }
                     releaseLocks();
                 }
             }
@@ -582,6 +659,23 @@ public class TransferActivity extends Activity {
                     socket.setSendBufferSize(4 * 1024 * 1024);
                     socket.setReceiveBufferSize(4 * 1024 * 1024);
                     activeSocket = socket;
+                    serveReceiverConnection(socket, mine, sessionId);
+                } catch (Exception e) {
+                    hideTransferProgress();
+                    setStatus("فشل الاستقبال: " + e.getMessage());
+                } finally {
+                    receiving = false;
+                    if (server != null) { try { server.close(); } catch (Exception ignored) {} }
+                    closeSocketQuietly(socket);
+                    releaseLocks();
+                }
+            }
+        }).start();
+    }
+
+
+    /** خدمة اتصال مستقبِل واحد بعد القبول: مصافحة، تأكيد SAS، ثم استقبال البروتوكول. */
+    private void serveReceiverConnection(Socket socket, TransferCrypto.KeyData mine, byte[] sessionId) throws Exception {
                     DataInputStream din = new DataInputStream(socket.getInputStream());
                     DataOutputStream dout = new DataOutputStream(socket.getOutputStream());
                     TransferCrypto.Session session = TransferCrypto.handshake(din, dout, mine, sessionId, true);
@@ -611,17 +705,204 @@ public class TransferActivity extends Activity {
                             (r.skippedCompleted > 0 ? "، ومكتمل مسبقاً " + r.skippedCompleted : "") +
                             (r.failed > 0 ? "، وفشل " + r.failed : "") +
                             (r.error != null ? " — " + r.error : ""));
+    }
+
+    // ---------- الاتصال المباشر (نقطة اتصال محلية بالجهاز) ----------
+
+    private void startReceiveDirect() {
+        if (destTreeUri == null) {
+            Toast.makeText(this, "اختر مجلد الحفظ أولاً", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (receiving) return;
+        if (!hasDirectPermission()) {
+            pendingDirectReceive = true;
+            requestDirectPermission();
+            return;
+        }
+        receiving = true;
+        opControl.reset();
+        acquireLocks();
+        setStatus("جارٍ إنشاء نقطة الاتصال المباشرة...");
+        new Thread(new Runnable() {
+            @Override public void run() {
+                ServerSocket server = null;
+                Socket socket = null;
+                try {
+                    final TransferCrypto.KeyData mine = TransferCrypto.generateKeyPair();
+                    final byte[] sessionId = new byte[16];
+                    new java.security.SecureRandom().nextBytes(sessionId);
+                    server = new ServerSocket(0);
+                    serverSocket = server;
+                    final int port = server.getLocalPort();
+                    final String[] ssidPass = new String[2];
+                    boolean started = startLocalHotspot(ssidPass);
+                    if (!started) {
+                        setStatus("تعذر إنشاء نقطة الاتصال على هذا الجهاز — جرّب وضع الشبكة العادية");
+                        return;
+                    }
+                    final String ip = findLocalIp();
+                    final String payload = "FV1D|" + ssidPass[0] + "|" + ssidPass[1] + "|" + ip + "|" + port + "|"
+                            + TransferCrypto.toBase64(sessionId) + "|"
+                            + TransferCrypto.toBase64(mine.publicEncoded()) + "|" + mine.algId;
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() { showQrDialog(payload, ip, port); }
+                    });
+                    setStatus("بانتظار اتصال المُرسِل عبر الشبكة المباشرة...");
+                    socket = server.accept();
+                    socket.setTcpNoDelay(true);
+                    socket.setSendBufferSize(4 * 1024 * 1024);
+                    socket.setReceiveBufferSize(4 * 1024 * 1024);
+                    activeSocket = socket;
+                    serveReceiverConnection(socket, mine, sessionId);
                 } catch (Exception e) {
                     hideTransferProgress();
-                    setStatus("فشل الاستقبال: " + e.getMessage());
+                    setStatus("فشل الاستقبال المباشر: " + e.getMessage());
                 } finally {
                     receiving = false;
                     if (server != null) { try { server.close(); } catch (Exception ignored) {} }
                     closeSocketQuietly(socket);
+                    if (localReservation != null) { try { localReservation.close(); } catch (Exception ignored) {} localReservation = null; }
                     releaseLocks();
                 }
             }
         }).start();
+    }
+
+    /** تشغيل نقطة اتصال محلية (LOHS) بنطاق 5GHz عند توفره. يعيد SSID/كلمة المرور في ssidPass. */
+    private boolean startLocalHotspot(final String[] ssidPass) {
+        final CountDownLatch latch = new CountDownLatch(1);
+        final boolean[] failed = new boolean[]{false};
+        try {
+            WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+            if (wm == null) return false;
+            // الواجهة العامة الوحيدة المتاحة في SDK: startLocalOnlyHotspot(callback, handler)
+            // النظام يختار النطاق (5GHz غالباً على الأجهزة الحديثة عند التوفر).
+            wm.startLocalOnlyHotspot(new WifiManager.LocalOnlyHotspotCallback() {
+                @Override public void onStarted(WifiManager.LocalOnlyHotspotReservation reservation) {
+                    localReservation = reservation;
+                    try {
+                        android.net.wifi.WifiConfiguration wc = reservation.getWifiConfiguration();
+                        ssidPass[0] = stripQuotes(wc.SSID);
+                        ssidPass[1] = wc.preSharedKey;
+                    } catch (Exception ignored) {}
+                    latch.countDown();
+                }
+                @Override public void onFailed(int reason) {
+                    failed[0] = true;
+                    latch.countDown();
+                }
+            }, new android.os.Handler(android.os.Looper.getMainLooper()));
+            latch.await(30, TimeUnit.SECONDS);
+            return !failed[0] && localReservation != null && ssidPass[0] != null;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static String randomPass(int len) {
+        String chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789";
+        StringBuilder sb = new StringBuilder();
+        java.security.SecureRandom r = new java.security.SecureRandom();
+        for (int i = 0; i < len; i++) sb.append(chars.charAt(r.nextInt(chars.length())));
+        return sb.toString();
+    }
+
+    private static String stripQuotes(String s) {
+        return s != null && s.startsWith("\"") && s.endsWith("\"") ? s.substring(1, s.length() - 1) : s;
+    }
+
+    private void connectDirect(final String ssid, final String pass, final String ip, final int port,
+                               final byte[] sessionId, final byte[] pub) {
+        if (Build.VERSION.SDK_INT < 29) {
+            Toast.makeText(this, "الاتصال المباشر البرمجي يحتاج Android 10 أو أحدث — فعّل نقطة الاتصال يدوياً ثم استخدم الاتصال اليدوي", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (!hasDirectPermission()) {
+            pendingDirectSsid = ssid;
+            pendingDirectPass = pass;
+            pendingDirectIp = ip;
+            pendingDirectPort = port;
+            pendingDirectSessionId = sessionId;
+            pendingDirectPub = pub;
+            requestDirectPermission();
+            return;
+        }
+        doConnectDirect(ssid, pass, ip, port, sessionId, pub);
+    }
+
+    private void doConnectDirect(final String ssid, final String pass, final String ip, final int port,
+                                 final byte[] sessionId, final byte[] pub) {
+        opControl.reset();
+        acquireLocks();
+        setStatus("جارٍ الانضمام للشبكة المباشرة...");
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            WifiNetworkSpecifier spec = new WifiNetworkSpecifier.Builder()
+                    .setSsid(ssid)
+                    .setWpa2Passphrase(pass)
+                    .build();
+            NetworkRequest request = new NetworkRequest.Builder()
+                    .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                    .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .setNetworkSpecifier(spec)
+                    .build();
+            cm.requestNetwork(request, new ConnectivityManager.NetworkCallback() {
+                @Override public void onAvailable(Network network) {
+                    boundNetwork = network;
+                    try {
+                        ConnectivityManager cm2 = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+                        if (cm2 != null) cm2.bindProcessToNetwork(network);
+                    } catch (Exception ignored) {}
+                    connectToReceiver(ip, port, sessionId, pub);
+                }
+                @Override public void onUnavailable() {
+                    setStatus("فشل الانضمام لشبكة النقل المباشر");
+                    releaseLocks();
+                }
+            }, 60000);
+        } catch (Exception e) {
+            setStatus("فشل الاتصال المباشر: " + e.getMessage());
+            releaseLocks();
+        }
+    }
+
+    private boolean hasDirectPermission() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            return checkSelfPermission(android.Manifest.permission.NEARBY_WIFI_DEVICES)
+                    == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        }
+        return checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION)
+                == android.content.pm.PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void requestDirectPermission() {
+        String perm = Build.VERSION.SDK_INT >= 33
+                ? android.Manifest.permission.NEARBY_WIFI_DEVICES
+                : android.Manifest.permission.ACCESS_FINE_LOCATION;
+        requestPermissions(new String[]{perm}, 2102);
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode != 2102) return;
+        boolean granted = grantResults.length > 0 && grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED;
+        if (pendingDirectReceive) {
+            pendingDirectReceive = false;
+            if (granted) startReceiveDirect();
+            else Toast.makeText(this, "إذن الاقتراب/الموقع مطلوب للاتصال المباشر", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (pendingDirectSsid != null) {
+            String ssid = pendingDirectSsid, pass = pendingDirectPass, ip = pendingDirectIp;
+            int port = pendingDirectPort;
+            byte[] sid = pendingDirectSessionId, pub = pendingDirectPub;
+            pendingDirectSsid = null; pendingDirectPass = null; pendingDirectIp = null;
+            pendingDirectPort = -1; pendingDirectSessionId = null; pendingDirectPub = null;
+            if (granted) doConnectDirect(ssid, pass, ip, port, sid, pub);
+            else Toast.makeText(this, "إذن الاقتراب/الموقع مطلوب للاتصال المباشر", Toast.LENGTH_LONG).show();
+        }
     }
 
     private int decideCollisionPolicy(final ArrayList<TransferProtocol.TransferEntry> entries) throws IOException {
@@ -720,6 +1001,7 @@ public class TransferActivity extends Activity {
                     @Override public void onClick(DialogInterface d, int w) {
                         opControl.cancel();
                         if (serverSocket != null) { try { serverSocket.close(); } catch (Exception ignored) {} }
+                        if (localReservation != null) { try { localReservation.close(); } catch (Exception ignored) {} localReservation = null; }
                     }
                 })
                 .setCancelable(false)
@@ -863,21 +1145,28 @@ public class TransferActivity extends Activity {
     }
 
     private String findLocalIp() {
+        String best = null;
+        int bestScore = -1;
         try {
             Enumeration<NetworkInterface> ifs = NetworkInterface.getNetworkInterfaces();
             while (ifs.hasMoreElements()) {
                 NetworkInterface ni = ifs.nextElement();
-                if (!ni.isUp() || ni.isLoopback() || ni.isVirtual()) continue;
+                if (!ni.isUp() || ni.isLoopback()) continue;
+                String name = ni.getName().toLowerCase(java.util.Locale.US);
+                int score = 1;
+                if (name.contains("swlan") || name.contains("ap") || name.contains("p2p")) score = 3;
+                else if (name.contains("wlan")) score = 2;
                 Enumeration<InetAddress> addrs = ni.getInetAddresses();
                 while (addrs.hasMoreElements()) {
                     InetAddress ia = addrs.nextElement();
-                    if (ia instanceof Inet4Address && !ia.isLoopbackAddress()) {
-                        return ia.getHostAddress();
+                    if (ia instanceof Inet4Address && !ia.isLoopbackAddress() && score > bestScore) {
+                        best = ia.getHostAddress();
+                        bestScore = score;
                     }
                 }
             }
         } catch (Exception ignored) {}
-        return "127.0.0.1";
+        return best != null ? best : "127.0.0.1";
     }
 
     @Override
@@ -897,12 +1186,33 @@ public class TransferActivity extends Activity {
         private ArrayList<TransferProtocol.TransferEntry> entries;
         private final HashMap<Integer, String> completed = new HashMap<Integer, String>();
         private final HashMap<Integer, Uri> tempUris = new HashMap<Integer, Uri>();
+        private final HashMap<Integer, File> tempFiles = new HashMap<Integer, File>();
+        private final File directRoot;
         private final HashSet<Integer> skipped = new HashSet<Integer>();
         private final HashMap<String, Uri> dirCache = new HashMap<String, Uri>();
         private final HashMap<String, HashMap<String, Uri>> childrenCache = new HashMap<String, HashMap<String, Uri>>();
         private File stateFile;
 
-        SafSink(Uri treeUri) { this.treeUri = treeUri; }
+        SafSink(Uri treeUri) {
+            this.treeUri = treeUri;
+            File resolved = null;
+            if (Build.VERSION.SDK_INT >= 30 && Environment.isExternalStorageManager()) {
+                try {
+                    String id = DocumentsContract.getTreeDocumentId(treeUri);
+                    int colon = id.indexOf(':');
+                    if (colon >= 0) {
+                        String vol = id.substring(0, colon);
+                        String rel = id.substring(colon + 1);
+                        File base = "primary".equals(vol)
+                                ? Environment.getExternalStorageDirectory()
+                                : new File("/storage/" + vol);
+                        File cand = rel.isEmpty() ? base : new File(base, rel);
+                        if (cand.isDirectory()) resolved = cand;
+                    }
+                } catch (Exception ignored) {}
+            }
+            directRoot = resolved;
+        }
 
         private String manifestKey(ArrayList<TransferProtocol.TransferEntry> es) {
             StringBuilder sb = new StringBuilder();
@@ -1011,6 +1321,11 @@ public class TransferActivity extends Activity {
 
         private void ensureFolder(String relativePath) throws IOException {
             if (relativePath == null || relativePath.isEmpty()) return;
+            if (directRoot != null) {
+                File d = new File(directRoot, relativePath);
+                if (!d.exists() && !d.mkdirs()) throw new IOException("فشل إنشاء مجلد الوجهة: " + relativePath);
+                return;
+            }
             String parentDocId = DocumentsContract.getTreeDocumentId(treeUri);
             for (String part : relativePath.split("/")) {
                 if (part.isEmpty()) continue;
@@ -1052,6 +1367,7 @@ public class TransferActivity extends Activity {
         }
 
         boolean existsByPath(String relativePath) {
+            if (directRoot != null) return new File(directRoot, relativePath).exists();
             try {
                 int slash = relativePath.lastIndexOf('/');
                 String parentDocId = parentDocIdOf(relativePath);
@@ -1083,6 +1399,15 @@ public class TransferActivity extends Activity {
                     @Override public void write(byte[] b, int off, int len) {}
                 };
             }
+            if (directRoot != null) {
+                File finDirect = new File(directRoot, e.path);
+                File parent = finDirect.getParentFile();
+                if (parent != null) parent.mkdirs();
+                File tmpDirect = new File(parent, ".fvpart-" + index);
+                if (tmpDirect.exists()) tmpDirect.delete();
+                tempFiles.put(index, tmpDirect);
+                return new FileOutputStream(tmpDirect);
+            }
             Uri parentUri = ensureParentUri(e.path);
             String parentDocId = DocumentsContract.getDocumentId(parentUri);
             String tempName = ".fvpart-" + index;
@@ -1105,6 +1430,30 @@ public class TransferActivity extends Activity {
         public void finishFile(int index, TransferProtocol.TransferEntry e, byte[] sha256) throws IOException {
             String shaHex = hex(sha256);
             if (skipped.contains(index)) {
+                completed.put(index, shaHex);
+                saveState();
+                return;
+            }
+            if (directRoot != null) {
+                File tmpDirect = tempFiles.remove(index);
+                if (tmpDirect == null) throw new IOException("ملف مؤقت مفقود: " + e.path);
+                File finDirect = new File(directRoot, e.path);
+                if (finDirect.exists()) {
+                    if (policy == 1) {
+                        finDirect.delete();
+                    } else {
+                        tmpDirect.delete();
+                        skipped.add(index);
+                        completed.put(index, shaHex);
+                        saveState();
+                        return;
+                    }
+                }
+                if (finDirect.getParentFile() != null) finDirect.getParentFile().mkdirs();
+                if (!tmpDirect.renameTo(finDirect)) {
+                    java.nio.file.Files.move(tmpDirect.toPath(), finDirect.toPath(),
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                }
                 completed.put(index, shaHex);
                 saveState();
                 return;
@@ -1140,6 +1489,8 @@ public class TransferActivity extends Activity {
         @Override
         public void abortFile(int index, TransferProtocol.TransferEntry e) {
             if (skipped.contains(index)) return;
+            File tmpDirect = tempFiles.remove(index);
+            if (tmpDirect != null) { tmpDirect.delete(); return; }
             Uri tempUri = tempUris.remove(index);
             if (tempUri != null) {
                 try { getContentResolver().delete(tempUri, null, null); } catch (Exception ignored) {}
