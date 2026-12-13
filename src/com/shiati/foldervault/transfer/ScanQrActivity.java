@@ -205,17 +205,60 @@ public class ScanQrActivity extends android.app.Activity {
             Image.Plane yPlane = image.getPlanes()[0];
             byte[] data = new byte[yPlane.getBuffer().remaining()];
             yPlane.getBuffer().get(data);
-            int w = image.getWidth();
-            int h = image.getHeight();
-            int stride = yPlane.getRowStride();
-            PlanarYUVLuminanceSource source = new PlanarYUVLuminanceSource(
-                    data, w, h, stride, h, 0, 0, false);
+            frameCount.incrementAndGet();
+            String text = decodeYuv(data, image.getWidth(), image.getHeight(), yPlane.getRowStride());
+            if (frameCount.get() % 60 == 0) {
+                android.util.Log.d("ScanQr", "frames=" + frameCount.get()
+                        + " size=" + image.getWidth() + "x" + image.getHeight()
+                        + " stride=" + yPlane.getRowStride()
+                        + " found=" + (text != null));
+            }
+            return text;
+        } catch (Exception e) {
+            return null;
+        }
+    }
+
+    private static final java.util.concurrent.atomic.AtomicInteger frameCount =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+
+    /**
+     * فك QR من بيانات YUV (المستوى Y) بمحاولات متعددة: عادي، مدوّر 90°،
+     * ومعكوس الألوان — لأن مستشعر الكاميرا يعطي إطاراً أفقياً دائماً.
+     * توقيع ZXing 3.5.3: (data, dataWidth=stride, dataHeight, left=0, top=0, width, height, reverse).
+     */
+    public static String decodeYuv(byte[] data, int w, int h, int stride) {
+        try {
+            com.google.zxing.LuminanceSource base =
+                    new PlanarYUVLuminanceSource(data, stride, h, 0, 0, w, h, false);
             Map<DecodeHintType, Object> hints = new EnumMap<DecodeHintType, Object>(DecodeHintType.class);
             hints.put(DecodeHintType.TRY_HARDER, Boolean.TRUE);
-            Result result = new QRCodeReader().decode(new BinaryBitmap(new HybridBinarizer(source)), hints);
+            String text = tryDecodeVariant(base, hints);
+            if (text != null) return text;
+            try {
+                text = tryDecodeVariant(base.rotateCounterClockwise(), hints);
+                if (text != null) return text;
+            } catch (Throwable ignored) {
+                // بعض مصادر الإضاءة لا تدعم التدوير؛ نتجاوزها
+            }
+            try {
+                text = tryDecodeVariant(base.invert(), hints);
+                if (text != null) return text;
+            } catch (Throwable ignored) {
+            }
+            return null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    private static String tryDecodeVariant(com.google.zxing.LuminanceSource src,
+                                           Map<DecodeHintType, Object> hints) {
+        try {
+            Result result = new QRCodeReader().decode(new BinaryBitmap(new HybridBinarizer(src)), hints);
             String text = result.getText();
             return text != null && text.startsWith("FV1|") ? text : null;
-        } catch (ReaderException e) {
+        } catch (Throwable ignored) {
             return null;
         }
     }
