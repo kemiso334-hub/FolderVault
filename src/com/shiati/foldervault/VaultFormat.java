@@ -37,6 +37,24 @@ package com.shiati.foldervault;
 public final class VaultFormat {
     public static final int FORMAT_VERSION = 1;
 
+    // v2: بيانات وصفية بلا بصمة لكل ملف (البصمات في فهرس ختامي) + كتلة امتداد.
+    // v3: مثل v2 لكن بيانات كل ملف مشفرة AES-256-GCM (نون مستقل + وسم لكل ملف).
+    // القارئ يدعم 1 و2 و3؛ الكاتب يكتب 2 بلا كلمة مرور و3 معها.
+    public static final int FORMAT_VERSION_2 = 2;
+    public static final int FORMAT_VERSION_3 = 3;
+
+    // كتلة الامتداد بعد الترويسة في v2/v3:
+    // extLen(int32, شامل نفسه) + flags(int32) + volumeIndex(int16) + volumeCount(int16)
+    // حقول الأجزاء محجوزة للتقسيم/الاستئناف مستقبلاً دون تغيير الصيغة.
+    public static final int EXT_BLOCK_SIZE = 12;
+    public static final int SALT_SIZE = 16;
+    public static final int CRYPTO_BLOCK_SIZE = SALT_SIZE + 4; // ملح + عدد تكرارات PBKDF2
+    public static final int GCM_NONCE_SIZE = 12;
+    public static final int GCM_TAG_BITS = 128;
+    // مقاطع GCM: كل مقطع (حتى 1MB) له نون مشتق ووسم مستقل، فيبقى فك
+    // التشفير متدفقاً بذاكرة محدودة على كل موفري التشفير دون عزل.
+    public static final int GCM_SEGMENT_SIZE = 1024 * 1024;
+
     public static final byte[] MAGIC = new byte[]{'F', 'V', 'L', 'T'};
     public static final byte[] FOOTER_MAGIC = new byte[]{'F', 'V', 'E', 'N', 'D'};
 

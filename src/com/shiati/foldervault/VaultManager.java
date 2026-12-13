@@ -39,6 +39,126 @@ public class VaultManager {
     // لكل ملف (كانت تكلّف استعلاماً كاملاً لكل مكوّن مسار في كل ملف)
     private final java.util.HashMap<String, Uri> dirUriCache = new java.util.HashMap<String, Uri>();
 
+    // كشف التصادمات عند الاستعادة: ذاكرة أبناء كل مجلد وجهة (اسم -> Uri)
+    private final java.util.HashMap<String, java.util.HashMap<String, Uri>> childrenCache =
+            new java.util.HashMap<String, java.util.HashMap<String, Uri>>();
+
+    public enum CollisionPolicy { SKIP_EXISTING, OVERWRITE }
+    public CollisionPolicy collisionPolicy = CollisionPolicy.SKIP_EXISTING;
+    public int restoreCreatedCount = 0;
+    public int restoreSkippedCount = 0;
+    public int restoreOverwrittenCount = 0;
+
+    // كلمة مرور النسخة المشفرة الحالية (v3)؛ تُوضع من الواجهة قبل العملية وتُمسح بعدها
+    private char[] vaultPassword = null;
+
+    public void setVaultPassword(char[] password) {
+        clearVaultPassword();
+        if (password != null && password.length > 0) {
+            vaultPassword = java.util.Arrays.copyOf(password, password.length);
+        }
+    }
+
+    public void clearVaultPassword() {
+        if (vaultPassword != null) {
+            java.util.Arrays.fill(vaultPassword, '\0');
+            vaultPassword = null;
+        }
+    }
+
+    /** قراءة رقم إصدار النسخة من الترويسة (لأي صيغة) دون تحقق كامل. -1 عند الفشل. */
+    public int peekVaultVersion(Uri uri) {
+        InputStream in = null;
+        try {
+            in = resolver.openInputStream(uri);
+            if (in == null) return -1;
+            byte[] head = new byte[8];
+            int n = 0;
+            while (n < 8) { int r = in.read(head, n, 8 - n); if (r < 0) break; n += r; }
+            if (n < 8) return -1;
+            if (head[0] != 'F' || head[1] != 'V' || head[2] != 'L' || head[3] != 'T') return -2;
+            return java.nio.ByteBuffer.wrap(head).getInt(4);
+        } catch (Exception e) {
+            return -1;
+        } finally {
+            if (in != null) { try { in.close(); } catch (IOException ignored) {} }
+        }
+    }
+
+    /** إيجاد ابن موجود بالاسم تحت مجلد (باستخدام ذاكرة الأبناء) أو null. */
+    private Uri findExistingChild(Uri treeUri, String parentDocId, String name) {
+        java.util.HashMap<String, Uri> names = childrenCache.get(parentDocId);
+        if (names == null) {
+            names = new java.util.HashMap<String, Uri>();
+            Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
+            Cursor c = null;
+            try {
+                c = resolver.query(childrenUri,
+                        new String[]{DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                                DocumentsContract.Document.COLUMN_DISPLAY_NAME},
+                        null, null, null);
+                if (c != null) {
+                    while (c.moveToNext()) {
+                        String docId = c.getString(0);
+                        String childName = c.getString(1);
+                        if (docId != null && childName != null) {
+                            names.put(childName, DocumentsContract.buildDocumentUriUsingTree(treeUri, docId));
+                        }
+                    }
+                }
+            } catch (Exception ignored) {
+            } finally {
+                if (c != null) { try { c.close(); } catch (Exception ignored) {} }
+            }
+            childrenCache.put(parentDocId, names);
+        }
+        return names.get(name);
+    }
+
+    /** عدد الملفات المختارة التي توجد أصلاً في وجهة الاستعادة (لتنبيه المستخدم). */
+    public int countExistingCollisions(Uri treeUri, ArrayList<VaultEntry> entries,
+                                       java.util.HashSet<Integer> selectedPositions) {
+        childrenCache.clear();
+        int collisions = 0;
+        try {
+            String rootId = DocumentsContract.getTreeDocumentId(treeUri);
+            for (Integer posObj : selectedPositions) {
+                int pos = posObj;
+                if (pos < 0 || pos >= entries.size()) continue;
+                VaultEntry e = entries.get(pos);
+                if (e.isFolder) continue;
+                String parentDocId = rootId;
+                boolean ok = true;
+                String parentPath = e.getParentPath();
+                if (parentPath != null && !parentPath.isEmpty()) {
+                    for (String part : parentPath.split("/")) {
+                        if (part.isEmpty()) continue;
+                        Uri child = findExistingChild(treeUri, parentDocId, part);
+                        if (child == null) { ok = false; break; }
+                        parentDocId = DocumentsContract.getDocumentId(child);
+                    }
+                }
+                if (ok && findExistingChild(treeUri, parentDocId, e.getName()) != null) {
+                    collisions++;
+                }
+            }
+        } catch (Exception ignored) {}
+        return collisions;
+    }
+
+    /** حلّ (وإنشاء عند الحاجة) مجلد الأب لملف داخل شجرة SAF. */
+    private Uri ensureParentDocumentUri(Uri treeUri, String relativePath) throws IOException {
+        String[] parts = relativePath.split("/");
+        String parentDocId = DocumentsContract.getTreeDocumentId(treeUri);
+        for (int i = 0; i < parts.length - 1; i++) {
+            if (parts[i].isEmpty()) continue;
+            Uri dir = findOrCreateDirectory(treeUri, parentDocId, parts[i]);
+            if (dir == null) return null;
+            parentDocId = DocumentsContract.getDocumentId(dir);
+        }
+        return DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId);
+    }
+
     // حالة النسخة الحالية التي تُبنى
     public ArrayList<VaultEntry> selectedEntries = new ArrayList<VaultEntry>();
     public ArrayList<Uri> selectedFolderUris = new ArrayList<Uri>(); // tree URIs للمجلدات المختارة
@@ -209,16 +329,9 @@ public class VaultManager {
             // النسخة الجزئية، فلا حاجة لتمرير فتح/إغلاق كامل قبل البدء)
             checkCancelled();
 
-            // التأكد من وجود hashes لكل الملفات
-            for (VaultEntry e : selectedEntries) {
-                if (e.isFolder) continue;
-                checkCancelled();
-                if (e.sha256 == null) {
-                    e.sha256 = computeSha256(resolver, e.sourceUri);
-                }
-            }
+            // البصمات تُحسب أثناء الكتابة نفسها (v2/v3): لا قراءة مسبقة مزدوجة.
             checkCancelled();
-            VaultWriter.VaultStats stats = VaultWriter.writeVault(resolver, out, selectedEntries, cancelListener);
+            VaultWriter.VaultStats stats = VaultWriter.writeVault(resolver, out, selectedEntries, cancelListener, vaultPassword);
             stats.vaultSize = getOutputSize(outputUri);
         } catch (IOException e) {
             // حذف النسخة الجزئية: ملف .fvault غير مكتمل لا يُترك في الوجهة حتى لا يبدو صالحاً
@@ -277,7 +390,7 @@ public class VaultManager {
                 return info;
             }
             checkCancelled();
-            return VaultReader.readAndVerify(in, cancelListener);
+            return VaultReader.readAndVerify(in, cancelListener, vaultPassword);
         } finally {
             if (in != null) {
                 try { in.close(); } catch (IOException ignored) {}
@@ -495,6 +608,10 @@ public class VaultManager {
         @Override
         protected Boolean doInBackground(Void... params) {
             dirUriCache.clear();
+            childrenCache.clear();
+            restoreCreatedCount = 0;
+            restoreSkippedCount = 0;
+            restoreOverwrittenCount = 0;
             InputStream vaultIn = null;
             try {
                 // تمريرة واحدة: فتح النسخة مرة واحدة واستعادة كل الملفات المختارة أثناء المرور
@@ -504,15 +621,48 @@ public class VaultManager {
                     return false;
                 }
 
+                final java.util.HashSet<String> skippedPaths = new java.util.HashSet<String>();
                 VaultReader.OutputFactory factory = new VaultReader.OutputFactory() {
+                    private final OutputStream DISCARD_SINK = new OutputStream() {
+                        @Override public void write(int b) {}
+                        @Override public void write(byte[] b, int off, int len) {}
+                    };
                     @Override
                     public OutputStream openOutput(VaultEntry entry) throws IOException {
                         checkCancelled();
-                        Uri fileUri = createDocumentInTree(restoreRootUri, entry.relativePath, "application/octet-stream");
+                        Uri parentDocUri = ensureParentDocumentUri(restoreRootUri, entry.relativePath);
+                        if (parentDocUri == null) {
+                            throw new IOException("فشل إنشاء مجلدات الوجهة: " + entry.relativePath);
+                        }
+                        String parentDocId = DocumentsContract.getDocumentId(parentDocUri);
+                        String fileName = entry.getName();
+                        Uri existing = findExistingChild(restoreRootUri, parentDocId, fileName);
+                        if (existing != null) {
+                            if (collisionPolicy == CollisionPolicy.SKIP_EXISTING) {
+                                restoreSkippedCount++;
+                                skippedPaths.add(entry.relativePath);
+                                return DISCARD_SINK;
+                            }
+                            // OVERWRITE: حذف الموجود أولاً حتى لا ينشئ SAF نسخة "(1)"
+                            restoreOverwrittenCount++;
+                            try { resolver.delete(existing, null, null); } catch (Exception ignored) {}
+                            java.util.HashMap<String, Uri> names = childrenCache.get(parentDocId);
+                            if (names != null) names.remove(fileName);
+                        }
+                        Uri fileUri = null;
+                        try {
+                            fileUri = DocumentsContract.createDocument(resolver, parentDocUri,
+                                    "application/octet-stream", fileName);
+                        } catch (Exception ex) {
+                            throw new IOException("فشل إنشاء ملف الوجهة: " + entry.relativePath, ex);
+                        }
                         if (fileUri == null) {
                             throw new IOException("فشل إنشاء ملف الوجهة: " + entry.relativePath);
                         }
                         createdUris.put(entry.relativePath, fileUri);
+                        java.util.HashMap<String, Uri> names = childrenCache.get(parentDocId);
+                        if (names != null) names.put(fileName, fileUri);
+                        restoreCreatedCount++;
                         OutputStream o = resolver.openOutputStream(fileUri, "w");
                         if (o == null) {
                             throw new IOException("لا يمكن فتح مخرج الكتابة: " + entry.relativePath);
@@ -521,6 +671,8 @@ public class VaultManager {
                     }
                     @Override
                     public void discard(VaultEntry entry) {
+                        // لا تحذف ملفاً موجوداً مسبقاً تم تخطيه عمداً
+                        if (skippedPaths.contains(entry.relativePath)) return;
                         Uri u = createdUris.remove(entry.relativePath);
                         if (u != null) {
                             try { resolver.delete(u, null, null); } catch (Exception ignored) {}
@@ -545,17 +697,34 @@ public class VaultManager {
                     }
                 };
 
-                VaultReader.restoreSelected(vaultIn, entries, selectedPositions, factory, cancelListener);
+                VaultReader.restoreSelected(vaultIn, entries, selectedPositions, factory, cancelListener, vaultPassword);
+                errorMessage = buildRestoreSummary(null);
                 return true;
             } catch (Exception e) {
-                errorMessage = e.getMessage();
+                errorMessage = buildRestoreSummary(e.getMessage());
                 Log.e(TAG, "فشل الاستعادة", e);
-                return false;
+                // استعادة جزئية مع رسائل واضحة بدل "فشل" كلي مضلل
+                return restoreCreatedCount > 0 || restoreSkippedCount > 0;
             } finally {
                 if (vaultIn != null) {
                     try { vaultIn.close(); } catch (IOException ignored) {}
                 }
             }
+        }
+
+        private String buildRestoreSummary(String failureReason) {
+            StringBuilder sb = new StringBuilder();
+            sb.append("تمت استعادة ").append(restoreCreatedCount).append(" ملف");
+            if (restoreOverwrittenCount > 0) sb.append("، واستُبدل ").append(restoreOverwrittenCount);
+            if (restoreSkippedCount > 0) sb.append("، وتُخطّي ").append(restoreSkippedCount).append(" موجود مسبقاً");
+            if (failureReason != null && !failureReason.isEmpty()) {
+                if (failureReason.contains("تم إلغاء")) {
+                    sb.append(" (تم إلغاء العملية)");
+                    return sb.toString();
+                }
+                sb.append(" — مع ملاحظات: ").append(failureReason);
+            }
+            return sb.toString();
         }
 
         @Override

@@ -265,7 +265,7 @@ public class MainActivity extends Activity {
                     Toast.makeText(MainActivity.this, "الرجاء اختيار مجلد واحد على الأقل", Toast.LENGTH_SHORT).show();
                     return;
                 }
-                vaultManager.pickCreateVaultLocation();
+                showBackupPasswordDialog();
             }
         });
         createBtn.setEnabled(vaultManager.selectedEntries.size() > 0);
@@ -503,11 +503,15 @@ public class MainActivity extends Activity {
 
             case VaultManager.REQUEST_OPEN_VAULT:
                 if (uri != null) {
-                    if (currentMode == MODE_VERIFY_PICK) {
-                        verifyVault(uri);
-                    } else if (currentMode == MODE_RESTORE_PICK) {
-                        openVaultForRestore(uri);
-                    }
+                    promptPasswordIfEncrypted(uri, new Runnable() {
+                        @Override public void run() {
+                            if (currentMode == MODE_VERIFY_PICK) {
+                                verifyVault(uri);
+                            } else if (currentMode == MODE_RESTORE_PICK) {
+                                openVaultForRestore(uri);
+                            }
+                        }
+                    });
                 }
                 break;
 
@@ -551,24 +555,10 @@ public class MainActivity extends Activity {
     private void createBackupToUri(final Uri outputUri) {
         progressOpStartMs = System.currentTimeMillis();
         progressDialog = showBarDialog("جاري الإعداد", "حساب بصمات الملفات...");
-        new AsyncTask<Void, Integer, Boolean>() {
+        new AsyncTask<Void, Void, Boolean>() {
             String error;
             @Override protected Boolean doInBackground(Void... params) {
                 try {
-                    // حساب SHA-256 لكل ملف مع عدّاد تقدم حقيقي
-                    int totalFiles = 0;
-                    for (final VaultEntry e : vaultManager.selectedEntries) {
-                        if (!e.isFolder) totalFiles++;
-                    }
-                    int processed = 0;
-                    for (final VaultEntry e : vaultManager.selectedEntries) {
-                        if (e.isFolder) continue;
-                        if (e.sha256 == null && e.sourceUri != null) {
-                            e.sha256 = VaultManager.computeSha256(vaultManager.activity.getContentResolver(), e.sourceUri);
-                        }
-                        processed++;
-                        publishProgress(processed, totalFiles);
-                    }
                     vaultManager.writeVaultToUri(outputUri, new VaultWriter.ProgressListener() {
                         @Override
                         public void onProgress(final long doneBytes, final long totalBytes, final String currentFile) {
@@ -584,19 +574,6 @@ public class MainActivity extends Activity {
                 } catch (Exception e) {
                     error = e.getMessage();
                     return false;
-                }
-            }
-            @Override protected void onProgressUpdate(Integer... values) {
-                if (progressDialog != null && values.length >= 2) {
-                    int done = values[0];
-                    int total = values[1];
-                    if (total > 0) {
-                        progressDialog.setIndeterminate(false);
-                        progressDialog.setMax(total);
-                        progressDialog.setProgress(done);
-                    }
-                    int pct = total > 0 ? (done * 100 / total) : 0;
-                    progressDialog.setMessage("حساب بصمات الملفات... " + done + " من " + total + " ملف (" + pct + "%)");
                 }
             }
             @Override protected void onPostExecute(Boolean success) {
@@ -637,6 +614,7 @@ public class MainActivity extends Activity {
             }
             @Override protected void onPostExecute(VaultReader.VaultInfo info) {
                 if (progressDialog != null) { progressDialog.dismiss(); progressDialog = null; }
+                vaultManager.clearVaultPassword();
                 if (info != null) {
                     showVerifyResult(vaultUri, info);
                 } else {
@@ -682,8 +660,164 @@ public class MainActivity extends Activity {
         }.execute();
     }
 
+    /** حوار كلمة مرور اختياري قبل إنشاء النسخة (AES-256-GCM). */
+    private void showBackupPasswordDialog() {
+        final android.widget.LinearLayout box = new android.widget.LinearLayout(this);
+        box.setOrientation(android.widget.LinearLayout.VERTICAL);
+        box.setPadding(48, 24, 48, 8);
+        final android.widget.CheckBox encCheck = new android.widget.CheckBox(this);
+        encCheck.setText("تشفير النسخة بكلمة مرور (AES-256-GCM)");
+        final android.widget.EditText pw1 = new android.widget.EditText(this);
+        pw1.setHint("كلمة المرور (8 أحرف على الأقل)");
+        pw1.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        pw1.setEnabled(false);
+        final android.widget.EditText pw2 = new android.widget.EditText(this);
+        pw2.setHint("تأكيد كلمة المرور");
+        pw2.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        pw2.setEnabled(false);
+        encCheck.setOnCheckedChangeListener(new android.widget.CompoundButton.OnCheckedChangeListener() {
+            @Override public void onCheckedChanged(android.widget.CompoundButton b, boolean checked) {
+                pw1.setEnabled(checked);
+                pw2.setEnabled(checked);
+            }
+        });
+        box.addView(encCheck);
+        box.addView(pw1);
+        box.addView(pw2);
+        android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(this)
+                .setTitle("خيارات النسخة الاحتياطية")
+                .setView(box)
+                .setPositiveButton("متابعة", null)
+                .setNegativeButton("إلغاء", null)
+                .create();
+        dialog.setOnShowListener(new android.content.DialogInterface.OnShowListener() {
+            @Override public void onShow(final android.content.DialogInterface d) {
+                ((android.app.AlertDialog) d).getButton(android.app.AlertDialog.BUTTON_POSITIVE)
+                        .setOnClickListener(new android.view.View.OnClickListener() {
+                            @Override public void onClick(android.view.View v) {
+                                if (encCheck.isChecked()) {
+                                    String a = pw1.getText().toString();
+                                    String b = pw2.getText().toString();
+                                    if (a.length() < 8) {
+                                        Toast.makeText(MainActivity.this, "كلمة المرور قصيرة (8 أحرف على الأقل)", Toast.LENGTH_SHORT).show();
+                                        return;
+                                    }
+                                    if (!a.equals(b)) {
+                                        Toast.makeText(MainActivity.this, "كلمتا المرور غير متطابقتين", Toast.LENGTH_SHORT).show();
+                                        return;
+                                    }
+                                    vaultManager.setVaultPassword(a.toCharArray());
+                                } else {
+                                    vaultManager.clearVaultPassword();
+                                }
+                                d.dismiss();
+                                vaultManager.pickCreateVaultLocation();
+                            }
+                        });
+            }
+        });
+        dialog.show();
+    }
+
+    /** إن كانت النسخة مشفرة (v3) اطلب كلمة المرور أولاً، وإلا تابع مباشرة. */
+    private void promptPasswordIfEncrypted(final Uri uri, final Runnable onReady) {
+        new Thread(new Runnable() {
+            @Override public void run() {
+                final int version = vaultManager.peekVaultVersion(uri);
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        if (version == VaultFormat.FORMAT_VERSION_3) {
+                            showPasswordEntryDialog(onReady);
+                        } else {
+                            vaultManager.clearVaultPassword();
+                            onReady.run();
+                        }
+                    }
+                });
+            }
+        }).start();
+    }
+
+    private void showPasswordEntryDialog(final Runnable onReady) {
+        final android.widget.EditText pw = new android.widget.EditText(this);
+        pw.setHint("كلمة مرور النسخة المشفرة");
+        pw.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        android.app.AlertDialog dialog = new android.app.AlertDialog.Builder(this)
+                .setTitle("نسخة مشفرة")
+                .setMessage("هذه النسخة محمية بـ AES-256-GCM. أدخل كلمة المرور للمتابعة.")
+                .setView(pw)
+                .setPositiveButton("فتح", null)
+                .setNegativeButton("إلغاء", new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(android.content.DialogInterface d, int which) {
+                        showMainScreen();
+                    }
+                })
+                .create();
+        dialog.setOnShowListener(new android.content.DialogInterface.OnShowListener() {
+            @Override public void onShow(final android.content.DialogInterface d) {
+                ((android.app.AlertDialog) d).getButton(android.app.AlertDialog.BUTTON_POSITIVE)
+                        .setOnClickListener(new android.view.View.OnClickListener() {
+                            @Override public void onClick(android.view.View v) {
+                                String a = pw.getText().toString();
+                                if (a.isEmpty()) {
+                                    Toast.makeText(MainActivity.this, "أدخل كلمة المرور", Toast.LENGTH_SHORT).show();
+                                    return;
+                                }
+                                vaultManager.setVaultPassword(a.toCharArray());
+                                d.dismiss();
+                                onReady.run();
+                            }
+                        });
+            }
+        });
+        dialog.show();
+    }
+
     private void doRestore(final Uri restoreRootUri) {
+        // فحص التصادمات أولاً: إن وُجدت ملفات بنفس الأسماء نسأل المستخدم
+        // (استبدال/تخطي) بدل أن ينشئ SAF نسخاً صامتة "(1)".
         progressOpStartMs = System.currentTimeMillis();
+        progressDialog = showBarDialog("فحص وجهة الاستعادة", "التحقق من الملفات الموجودة مسبقاً...");
+        final ArrayList<VaultEntry> restoreEntries = restoreInfo != null
+                ? restoreInfo.entries : new ArrayList<VaultEntry>();
+        final java.util.HashSet<Integer> sel = new java.util.HashSet<Integer>(selectedRestoreIndices);
+        new AsyncTask<Void, Void, Integer>() {
+            @Override protected Integer doInBackground(Void... params) {
+                return vaultManager.countExistingCollisions(restoreRootUri, restoreEntries, sel);
+            }
+            @Override protected void onPostExecute(Integer collisions) {
+                if (progressDialog != null) { progressDialog.dismiss(); progressDialog = null; }
+                if (collisions != null && collisions > 0) {
+                    new android.app.AlertDialog.Builder(MainActivity.this)
+                            .setTitle("ملفات موجودة في الوجهة")
+                            .setMessage("وجدنا " + collisions + " ملفاً بنفس أسماء ملفات النسخة في مجلد الاستعادة. ماذا تريد؟")
+                            .setItems(new String[]{"تخطي الموجود (موصى به)", "استبدال الموجود", "إلغاء الاستعادة"},
+                                    new android.content.DialogInterface.OnClickListener() {
+                                        @Override public void onClick(android.content.DialogInterface d, int which) {
+                                            if (which == 0) {
+                                                vaultManager.collisionPolicy = VaultManager.CollisionPolicy.SKIP_EXISTING;
+                                                startRestore(restoreRootUri);
+                                            } else if (which == 1) {
+                                                vaultManager.collisionPolicy = VaultManager.CollisionPolicy.OVERWRITE;
+                                                startRestore(restoreRootUri);
+                                            }
+                                        }
+                                    })
+                            .show();
+                } else {
+                    vaultManager.collisionPolicy = VaultManager.CollisionPolicy.SKIP_EXISTING;
+                    startRestore(restoreRootUri);
+                }
+            }
+        }.execute();
+    }
+
+    private void startRestore(final Uri restoreRootUri) {
+        progressOpStartMs = System.currentTimeMillis();
+        vaultManager.resetCancellation();
         progressDialog = showBarDialog("جاري الاستعادة", "كتابة الملفات...");
         ArrayList<VaultEntry> restoreEntries = restoreInfo != null
                 ? restoreInfo.entries : new ArrayList<VaultEntry>();
@@ -704,8 +838,11 @@ public class MainActivity extends Activity {
                         runOnUiThread(new Runnable() {
                             @Override public void run() {
                                 if (progressDialog != null) { progressDialog.dismiss(); progressDialog = null; }
+                                vaultManager.clearVaultPassword();
                                 if (success) {
-                                    Toast.makeText(MainActivity.this, "اكتملت الاستعادة بنجاح", Toast.LENGTH_LONG).show();
+                                    String msg = (errorMessage != null && !errorMessage.isEmpty())
+                                            ? errorMessage : "اكتملت الاستعادة بنجاح";
+                                    Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show();
                                     showMainScreen();
                                 } else {
                                     Toast.makeText(MainActivity.this, "فشل الاستعادة: " + errorMessage, Toast.LENGTH_LONG).show();
