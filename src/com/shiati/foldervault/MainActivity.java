@@ -543,7 +543,7 @@ public class MainActivity extends Activity {
             if (pct > 100) pct = 100;
             progressDialog.setProgress((int) pct);
         }
-        setBarProgress(doneBytes, totalBytes, currentFile);
+        progressDialog.setMessage(formatProgress(doneBytes, totalBytes, currentFile));
     }
 
     // ==================== العمليات ====================
