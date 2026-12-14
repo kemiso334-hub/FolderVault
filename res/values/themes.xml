@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.FolderVault" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:colorPrimary">#0B6B44</item>
+        <item name="android:colorPrimaryDark">#064E32</item>
+        <item name="android:colorAccent">#0B6B44</item>
+        <item name="android:colorControlActivated">#0B6B44</item>
+        <item name="android:windowBackground">#F3F8F4</item>
+        <item name="android:textColorPrimary">#14231B</item>
+        <item name="android:textColorSecondary">#64796B</item>
+        <item name="android:colorBackground">#F3F8F4</item>
+    </style>
+</resources>

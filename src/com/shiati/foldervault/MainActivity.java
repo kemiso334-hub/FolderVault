@@ -2,6 +2,9 @@ package com.shiati.foldervault;
 
 import android.app.Activity;
 import android.app.ProgressDialog;
+import android.content.res.ColorStateList;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.AsyncTask;
@@ -118,7 +121,8 @@ public class MainActivity extends Activity {
     private void buildUI() {
         root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(16, 16, 16, 16);
+        root.setBackgroundColor(0xFFF3F8F4);
+        root.setPadding(dp(16), dp(16), dp(16), dp(16));
 
         scroll = new ScrollView(this);
         scroll.setFillViewport(true);
@@ -136,10 +140,34 @@ public class MainActivity extends Activity {
         content.removeAllViews();
     }
 
+    private int dp(int v) {
+        return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
+    }
+
+    private GradientDrawable roundedBg(int fill, int stroke, int radiusDp) {
+        GradientDrawable d = new GradientDrawable();
+        d.setShape(GradientDrawable.RECTANGLE);
+        d.setCornerRadius(dp(radiusDp));
+        d.setColor(fill);
+        if (stroke != 0) d.setStroke(dp(1), stroke);
+        return d;
+    }
+
+    private GradientDrawable cardBg() {
+        return roundedBg(0xFFFFFFFF, 0xFFD8EADD, 14);
+    }
+
+    private RippleDrawable primaryButtonBg() {
+        return new RippleDrawable(ColorStateList.valueOf(0x33FFFFFF),
+                roundedBg(0xFF0B6B44, 0, 16), null);
+    }
+
     private TextView titleView(String text) {
         TextView tv = new TextView(this);
         tv.setText(text);
-        tv.setTextSize(22);
+        tv.setTextSize(24);
+        tv.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        tv.setTextColor(0xFF0B6B44);
         tv.setPadding(0, 0, 0, 16);
         tv.setGravity(Gravity.CENTER);
         tv.setLayoutParams(new LinearLayout.LayoutParams(
@@ -150,9 +178,15 @@ public class MainActivity extends Activity {
     private Button button(String text, final View.OnClickListener listener) {
         Button b = new Button(this);
         b.setText(text);
-        b.setPadding(12, 14, 12, 14);
-        b.setLayoutParams(new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        b.setTextSize(16);
+        b.setAllCaps(false);
+        b.setTextColor(0xFFFFFFFF);
+        b.setBackground(primaryButtonBg());
+        b.setPadding(dp(14), dp(12), dp(14), dp(12));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.setMargins(0, dp(3), 0, dp(3));
+        b.setLayoutParams(lp);
         b.setOnClickListener(listener);
         return b;
     }
@@ -161,7 +195,7 @@ public class MainActivity extends Activity {
         View v = new View(this);
         v.setLayoutParams(new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 1));
-        v.setBackgroundColor(0xFFE0E0E0);
+        v.setBackgroundColor(0xFFD8EADD);
         content.addView(v);
     }
 
@@ -174,6 +208,8 @@ public class MainActivity extends Activity {
         TextView title = new TextView(this);
         title.setText("FolderVault");
         title.setTextSize(30);
+        title.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        title.setTextColor(0xFF0B6B44);
         title.setPadding(0, 8, 0, 8);
         title.setGravity(Gravity.CENTER);
         content.addView(title);
@@ -181,6 +217,7 @@ public class MainActivity extends Activity {
         TextView subtitle = new TextView(this);
         subtitle.setText("نسخ احتياطي للمجلدات إلى ملف .fvault مستقل واستعادته في أي وقت وعلى أي جهاز");
         subtitle.setTextSize(14);
+        subtitle.setTextColor(0xFF64796B);
         subtitle.setPadding(0, 0, 0, 24);
         subtitle.setGravity(Gravity.CENTER);
         content.addView(subtitle);
@@ -246,6 +283,9 @@ public class MainActivity extends Activity {
             ArrayAdapter<String> adapter = new ArrayAdapter<String>(this,
                     android.R.layout.simple_list_item_1, items);
             list.setAdapter(adapter);
+            list.setBackground(cardBg());
+            list.setDivider(new android.graphics.drawable.ColorDrawable(0xFFD8EADD));
+            list.setDividerHeight(dp(1));
             list.setLayoutParams(new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, 300));
             content.addView(list);
@@ -313,7 +353,7 @@ public class MainActivity extends Activity {
             ok.setText("النتيجة: النسخة سليمة وصالحة للاستعادة");
             ok.setTextSize(16);
             ok.setPadding(0, 0, 0, 12);
-            ok.setTextColor(0xFF2E7D32);
+            ok.setTextColor(0xFF0B6B44);
             content.addView(ok);
 
             TextView ver = new TextView(this);
@@ -400,6 +440,9 @@ public class MainActivity extends Activity {
             final ArrayAdapter<String> adapter = new ArrayAdapter<String>(this,
                     android.R.layout.simple_list_item_multiple_choice, items);
             list.setAdapter(adapter);
+            list.setBackground(cardBg());
+            list.setDivider(new android.graphics.drawable.ColorDrawable(0xFFD8EADD));
+            list.setDividerHeight(dp(1));
             list.setChoiceMode(ListView.CHOICE_MODE_MULTIPLE);
             list.setLayoutParams(new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT, 400));
