@@ -66,9 +66,15 @@ public final class TransferProtocol {
         void beginSession(ArrayList<TransferEntry> entries, int policySkipOrOverwrite) throws IOException;
         boolean isCompleted(int index);
         boolean existsFinal(int index, TransferEntry e) throws IOException;
-        OutputStream beginFile(int index, TransferEntry e, boolean skipExisting) throws IOException;
+        OutputStream beginFile(int index, TransferEntry e, boolean skipExisting, long resumeOffset) throws IOException;
         void finishFile(int index, TransferEntry e, byte[] sha256) throws IOException;
         void abortFile(int index, TransferEntry e) throws IOException;
+        /** حجم الجزء المؤقت المحفوظ من ملف لم يكتمل بعد (لاستئناف داخل الملف). */
+        default long partialLength(int index, TransferEntry e) throws IOException { return 0; }
+        /** بذرة بصمة الجزء السابق عند الاستئناف: يقرأ المؤقت الحالي ويغذّي md. */
+        default void hashPrefix(int index, TransferEntry e, MessageDigest md) throws IOException {}
+        /** يُستدعى عند انقطاع الاتصال منتصف ملف: يُحتفظ بالمؤقت (لا يُحذف) لحفظ التقدم. */
+        default void pauseFile(int index, TransferEntry e, long receivedTotal) throws IOException {}
     }
 
     /** يُستدعى بعد استلام المخطط (للحوار عن التصادمات)؛ يعيد 0=تخطي، 1=استبدال. */
@@ -187,7 +193,17 @@ public final class TransferProtocol {
         Frame resumeFrame = readFrame(din);
         if (resumeFrame.type != T_RESUME) throw new IOException("بروتوكول النقل: رد غير متوقع من المستقبل");
         HashSet<Integer> completed = new HashSet<Integer>();
-        for (int idx : decodeInts(resumeFrame.data)) completed.add(idx);
+        int partialIdx = -1;
+        long partialBytes = 0;
+        {
+            DataInputStream rd = new DataInputStream(new ByteArrayInputStream(resumeFrame.data));
+            int n = rd.readInt();
+            for (int k = 0; k < n; k++) completed.add(rd.readInt());
+            if (rd.available() >= 12) {
+                partialIdx = rd.readInt();
+                partialBytes = rd.readLong();
+            }
+        }
 
         long totalBytes = 0;
         int totalFiles = 0;
@@ -209,20 +225,49 @@ public final class TransferProtocol {
                 continue;
             }
             control.checkpoint();
-            // FILE_BEGIN: index + size + path
+            MessageDigest md = newMd();
+            long resumeOffset = 0;
+            InputStream in = source.open(e);
+            if (i == partialIdx && partialBytes > 0 && partialBytes < e.size) {
+                // استئناف داخل الملف: بصم الجزء المتخطى محلياً (دون إرساله)
+                long toHash = partialBytes;
+                boolean prefixOk = true;
+                while (toHash > 0) {
+                    int wantH = (int) Math.min(CHUNK, toHash);
+                    int gotH = 0;
+                    while (gotH < wantH) {
+                        int n = in.read(buf, gotH, wantH - gotH);
+                        if (n < 0) break;
+                        gotH += n;
+                    }
+                    if (gotH < wantH) { prefixOk = false; break; }
+                    md.update(buf, 0, gotH);
+                    toHash -= gotH;
+                }
+                if (prefixOk) {
+                    resumeOffset = partialBytes;
+                } else {
+                    // المصدر قصُر عن الجزء المحفوظ: إعادة من الصفر بأمان
+                    md.reset();
+                    try { in.close(); } catch (IOException ignored) {}
+                    in = source.open(e);
+                    resumeOffset = 0;
+                }
+                doneBytes += resumeOffset;
+            }
+            // FILE_BEGIN: index + size + offset + path
             ByteArrayOutputStream bb = new ByteArrayOutputStream();
             DataOutputStream bd = new DataOutputStream(bb);
             bd.writeInt(i);
             bd.writeLong(e.size);
+            bd.writeLong(resumeOffset);
             byte[] pb = e.path.getBytes("UTF-8");
             bd.writeInt(pb.length);
             bd.write(pb);
             bd.flush();
             writeFrame(dout, T_FILE_BEGIN, bb.toByteArray());
 
-            MessageDigest md = newMd();
-            long remaining = e.size;
-            InputStream in = source.open(e);
+            long remaining = e.size - resumeOffset;
             try {
                 while (remaining > 0) {
                     control.checkpoint();
@@ -312,9 +357,24 @@ public final class TransferProtocol {
             }
         }
         result.skippedCompleted = completedList.size();
-        int[] arr = new int[completedList.size()];
-        for (int i = 0; i < arr.length; i++) arr[i] = completedList.get(i);
-        writeFrame(dout, T_RESUME, encodeInts(arr));
+        int partialIdx = -1;
+        long partialBytes = 0;
+        for (int i = 0; i < entries.size(); i++) {
+            TransferEntry e = entries.get(i);
+            if (e.isFolder || sink.isCompleted(i)) continue;
+            long pl = sink.partialLength(i, e);
+            if (pl > 0 && pl < e.size) { partialIdx = i; partialBytes = pl; break; }
+        }
+        {
+            ByteArrayOutputStream rb = new ByteArrayOutputStream();
+            DataOutputStream rd = new DataOutputStream(rb);
+            rd.writeInt(completedList.size());
+            for (Integer ci : completedList) rd.writeInt(ci);
+            rd.writeInt(partialIdx);
+            rd.writeLong(partialBytes);
+            rd.flush();
+            writeFrame(dout, T_RESUME, rb.toByteArray());
+        }
 
         byte[] buf = new byte[CHUNK];
         long lastNotify = System.currentTimeMillis();
@@ -331,6 +391,7 @@ public final class TransferProtocol {
             DataInputStream bd = new DataInputStream(new ByteArrayInputStream(f.data));
             int idx = bd.readInt();
             long size = bd.readLong();
+            long resumeOffset = bd.available() >= 8 ? bd.readLong() : 0;
             int plen = bd.readInt();
             byte[] pb = new byte[plen];
             bd.readFully(pb);
@@ -338,9 +399,16 @@ public final class TransferProtocol {
             TransferEntry e = entries.get(idx);
 
             boolean skip = policy == 0 && sink.existsFinal(idx, e);
-            OutputStream out = new BufferedOutputStream(sink.beginFile(idx, e, skip), 1024 * 1024);
+            long actualPartial = resumeOffset > 0 ? sink.partialLength(idx, e) : 0;
+            long effectiveOffset = (resumeOffset > 0 && actualPartial == resumeOffset) ? resumeOffset : 0;
+            OutputStream out = new BufferedOutputStream(sink.beginFile(idx, e, skip, effectiveOffset), 1024 * 1024);
             MessageDigest md = newMd();
-            long remaining = size;
+            if (effectiveOffset > 0 && !skip) {
+                sink.hashPrefix(idx, e, md);
+                doneBytes += effectiveOffset;
+            }
+            long remaining = size - effectiveOffset;
+            long receivedThisSession = 0;
             boolean streamOk = true;
             try {
                 while (remaining > 0) {
@@ -354,8 +422,14 @@ public final class TransferProtocol {
                     }
                     if (got < want) { streamOk = false; break; }
                     md.update(buf, 0, got);
-                    out.write(buf, 0, got);
+                    try {
+                        out.write(buf, 0, got);
+                    } catch (IOException we) {
+                        streamOk = false;
+                        break;
+                    }
                     remaining -= got;
+                    receivedThisSession += got;
                     doneBytes += got;
                     long now = System.currentTimeMillis();
                     if (listener != null && now - lastNotify >= NOTIFY_INTERVAL_MS) {
@@ -367,8 +441,9 @@ public final class TransferProtocol {
                 try { out.close(); } catch (IOException ignored) {}
             }
             if (!streamOk) {
-                sink.abortFile(idx, e);
-                result.error = "انقطع الاتصال أثناء استقبال: " + e.path;
+                // انقطاع منتصف ملف: احتفظ بالجزء المؤقت للاستئناف لاحقاً
+                sink.pauseFile(idx, e, effectiveOffset + receivedThisSession);
+                result.error = "انقطع الاتصال أثناء استقبال: " + e.path + " — يمكن الاستئناف بإعادة الاتصال";
                 result.failed++;
                 break;
             }

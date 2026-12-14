@@ -82,6 +82,7 @@ public class TransferActivity extends Activity {
 
     private TextView statusText;
     private TextView sourcesText;
+    private Button resumeSendBtn;
     private TextView destText;
     private ProgressDialog progressDialog;
     private ServerSocket serverSocket;
@@ -156,6 +157,11 @@ public class TransferActivity extends Activity {
         sourcesText.setTextSize(15);
         sourcesText.setPadding(0, 16, 0, 16);
         sendBox.addView(sourcesText);
+        resumeSendBtn = bigButton("استئناف النقل السابق", new View.OnClickListener() {
+            @Override public void onClick(View v) { loadSendState(); }
+        });
+        resumeSendBtn.setVisibility(hasSendState() ? View.VISIBLE : View.GONE);
+        sendBox.addView(resumeSendBtn);
         sendBox.addView(bigButton("مسح QR والاتصال بالجهاز المستقبِل", new View.OnClickListener() {
             @Override public void onClick(View v) { startActivityForResult(new Intent(TransferActivity.this, ScanQrActivity.class), REQ_SCAN_QR); }
         }));
@@ -252,6 +258,67 @@ public class TransferActivity extends Activity {
         return String.format(java.util.Locale.US, "%.2f جيجابايت", bytes / 1073741824.0);
     }
 
+    // ---------- حفظ/استعادة جلسة الإرسال (استئناف بعد الإغلاق وإعادة التشغيل) ----------
+
+    private File sendStateFile() {
+        return new File(getFilesDir(), "transfer-send-state.txt");
+    }
+
+    private boolean hasSendState() {
+        try { return sendStateFile().length() > 0; } catch (Exception e) { return false; }
+    }
+
+    private void saveSendState() {
+        try {
+            StringBuilder sb = new StringBuilder();
+            for (TransferProtocol.TransferEntry e : sendEntries) {
+                sb.append(e.path.replace("\u001f", " ")).append("\u001f")
+                        .append(e.size).append("\u001f")
+                        .append(e.modified).append("\u001f")
+                        .append(e.isFolder ? 1 : 0).append("\u001f")
+                        .append(e.source == null ? "" : e.source.toString())
+                        .append("\n");
+            }
+            File f = sendStateFile();
+            File tmp = new File(f.getParentFile(), f.getName() + ".tmp");
+            try (FileOutputStream o = new FileOutputStream(tmp)) {
+                o.write(sb.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }
+            if (f.exists()) f.delete();
+            tmp.renameTo(f);
+        } catch (Exception ignored) {}
+    }
+
+    private void clearSendState() {
+        try { sendStateFile().delete(); } catch (Exception ignored) {}
+        if (resumeSendBtn != null) resumeSendBtn.setVisibility(View.GONE);
+    }
+
+    private void loadSendState() {
+        try {
+            java.util.List<String> lines = java.nio.file.Files.readAllLines(
+                    sendStateFile().toPath(), java.nio.charset.StandardCharsets.UTF_8);
+            ArrayList<TransferProtocol.TransferEntry> loaded = new ArrayList<TransferProtocol.TransferEntry>();
+            for (String line : lines) {
+                if (line.isEmpty()) continue;
+                String[] parts = line.split("\u001f", -1);
+                if (parts.length < 5) continue;
+                Object src = parts[4].isEmpty() ? null : Uri.parse(parts[4]);
+                loaded.add(new TransferProtocol.TransferEntry(parts[0],
+                        Long.parseLong(parts[1]), Long.parseLong(parts[2]),
+                        "1".equals(parts[3]), src));
+            }
+            if (!loaded.isEmpty()) {
+                sendEntries.clear();
+                sendEntries.addAll(loaded);
+                updateSourcesSummary();
+                setStatus("تمت استعادة جلسة النقل السابق (" + loaded.size() + " إدخالاً). اتصل بالمستقبِل للاستئناف.");
+            }
+        } catch (Exception e) {
+            setStatus("تعذر استعادة جلسة النقل السابقة: " + e.getMessage());
+        }
+    }
+
     // ---------- منتقيات SAF ----------
 
     private void pickTrees() {
@@ -281,6 +348,10 @@ public class TransferActivity extends Activity {
             if (!sendTreeUris.contains(uri)) sendTreeUris.add(uri);
             buildSendEntriesAsync();
         } else if (requestCode == REQ_ADD_FILES || requestCode == REQ_ADD_BACKUPS) {
+            int flags = data.getFlags() & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+            if (flags != 0 && uri != null) {
+                try { getContentResolver().takePersistableUriPermission(uri, flags); } catch (Exception ignored) {}
+            }
             ArrayList<Uri> uris = new ArrayList<Uri>();
             if (uri != null) uris.add(uri);
             if (data.getClipData() != null) {
@@ -577,6 +648,7 @@ public class TransferActivity extends Activity {
                     if (!confirmSas(session.sasCode)) {
                         throw new IOException("أُلغي تأكيد رمز التحقق");
                     }
+                    saveSendState();
                     setStatus("متصل — جارٍ إرسال الملفات...");
                     showTransferProgress("إرسال الملفات");
                     TransferCrypto.SegmentedOutputStream cout =
@@ -603,12 +675,18 @@ public class TransferActivity extends Activity {
                                 }
                             }, opControl, progressListener());
                     hideTransferProgress();
+                    if (r.failed == 0) clearSendState();
                     setStatus("اكتمل الإرسال: " + r.completed + " ملف" +
                             (r.skippedCompleted > 0 ? "، وتخطي " + r.skippedCompleted + " مكتمل مسبقاً" : "") +
                             (r.failed > 0 ? "، وفشل " + r.failed : ""));
                 } catch (Exception e) {
                     hideTransferProgress();
-                    setStatus("فشل الإرسال: " + e.getMessage());
+                    String msg = e.getMessage() != null ? e.getMessage() : "";
+                    if (e instanceof java.io.EOFException || msg.contains("انقطع") || msg.contains("Connection reset") || msg.contains("Broken pipe")) {
+                        setStatus("انقطع الاتصال — أعد الاتصال بنفس الطريقة للاستئناف من حيث توقف");
+                    } else {
+                        setStatus("فشل الإرسال: " + e.getMessage());
+                    }
                 } finally {
                     closeSocketQuietly(socket);
                     if (boundNetwork != null) {
@@ -1455,7 +1533,7 @@ public class TransferActivity extends Activity {
         }
 
         @Override
-        public OutputStream beginFile(int index, TransferProtocol.TransferEntry e, boolean skipExisting) throws IOException {
+        public OutputStream beginFile(int index, TransferProtocol.TransferEntry e, boolean skipExisting, long resumeOffset) throws IOException {
             if (skipExisting) {
                 skipped.add(index);
                 return new OutputStream() {
@@ -1468,29 +1546,89 @@ public class TransferActivity extends Activity {
                 File parent = finDirect.getParentFile();
                 if (parent != null) parent.mkdirs();
                 File tmpDirect = new File(parent, ".fvpart-" + index);
-                if (tmpDirect.exists()) tmpDirect.delete();
+                boolean append = resumeOffset > 0 && tmpDirect.isFile() && tmpDirect.length() == resumeOffset;
+                if (!append && tmpDirect.exists()) tmpDirect.delete();
                 tempFiles.put(index, tmpDirect);
-                return new FileOutputStream(tmpDirect);
+                return new java.io.BufferedOutputStream(new FileOutputStream(tmpDirect, append), 1024 * 1024);
             }
             Uri parentUri = ensureParentUri(e.path);
             String parentDocId = DocumentsContract.getDocumentId(parentUri);
             String tempName = ".fvpart-" + index;
-            Uri oldTemp = findChild(parentDocId, tempName);
-            if (oldTemp != null) {
-                try { getContentResolver().delete(oldTemp, null, null); } catch (Exception ignored) {}
-                childrenOf(parentDocId).remove(tempName);
+            Uri tempUri = null;
+            String mode = "w";
+            if (resumeOffset > 0) {
+                tempUri = findChild(parentDocId, tempName);
+                if (tempUri != null) mode = "wa"; // إلحاق بالجزء السابق
             }
-            Uri tempUri = DocumentsContract.createDocument(getContentResolver(), parentUri,
-                    "application/octet-stream", tempName);
-            if (tempUri == null) throw new IOException("فشل إنشاء ملف مؤقت للوجهة: " + e.path);
+            if (tempUri == null) {
+                Uri oldTemp = findChild(parentDocId, tempName);
+                if (oldTemp != null) {
+                    try { getContentResolver().delete(oldTemp, null, null); } catch (Exception ignored) {}
+                    childrenOf(parentDocId).remove(tempName);
+                }
+                tempUri = DocumentsContract.createDocument(getContentResolver(), parentUri,
+                        "application/octet-stream", tempName);
+                if (tempUri == null) throw new IOException("فشل إنشاء ملف مؤقت للوجهة: " + e.path);
+                childrenOf(parentDocId).put(tempName, tempUri);
+            }
             tempUris.put(index, tempUri);
-            childrenOf(parentDocId).put(tempName, tempUri);
-            OutputStream o = getContentResolver().openOutputStream(tempUri, "w");
+            OutputStream o = getContentResolver().openOutputStream(tempUri, mode);
             if (o == null) throw new IOException("لا يمكن فتح مخرج الكتابة: " + e.path);
             return o;
         }
 
         @Override
+        public long partialLength(int index, TransferProtocol.TransferEntry e) {
+            try {
+                if (directRoot != null) {
+                    File finDirect = new File(directRoot, e.path);
+                    File parent = finDirect.getParentFile();
+                    if (parent == null) return 0;
+                    File tmp = new File(parent, ".fvpart-" + index);
+                    return tmp.isFile() ? tmp.length() : 0;
+                }
+                String parentDocId = parentDocIdOf(e.path);
+                if (parentDocId == null) return 0;
+                Uri tempUri = findChild(parentDocId, ".fvpart-" + index);
+                if (tempUri == null) return 0;
+                Cursor c = null;
+                try {
+                    c = getContentResolver().query(tempUri,
+                            new String[]{OpenableColumns.SIZE}, null, null, null);
+                    if (c != null && c.moveToFirst()) return c.getLong(0);
+                } finally {
+                    if (c != null) { try { c.close(); } catch (Exception ignored) {} }
+                }
+            } catch (Exception ignored) {}
+            return 0;
+        }
+
+        @Override
+        public void hashPrefix(int index, TransferProtocol.TransferEntry e, java.security.MessageDigest md) throws IOException {
+            InputStream in = null;
+            try {
+                if (directRoot != null) {
+                    File finDirect = new File(directRoot, e.path);
+                    File parent = finDirect.getParentFile();
+                    if (parent == null) return;
+                    in = new java.io.BufferedInputStream(new FileInputStream(new File(parent, ".fvpart-" + index)), 1024 * 1024);
+                } else {
+                    String parentDocId = parentDocIdOf(e.path);
+                    if (parentDocId == null) return;
+                    Uri tempUri = findChild(parentDocId, ".fvpart-" + index);
+                    if (tempUri == null) return;
+                    in = getContentResolver().openInputStream(tempUri);
+                    if (in == null) return;
+                    in = new java.io.BufferedInputStream(in, 1024 * 1024);
+                }
+                byte[] buf = new byte[1024 * 1024];
+                int n;
+                while ((n = in.read(buf)) > 0) md.update(buf, 0, n);
+            } finally {
+                if (in != null) { try { in.close(); } catch (Exception ignored) {} }
+            }
+        }
+
         public void finishFile(int index, TransferProtocol.TransferEntry e, byte[] sha256) throws IOException {
             String shaHex = hex(sha256);
             if (skipped.contains(index)) {

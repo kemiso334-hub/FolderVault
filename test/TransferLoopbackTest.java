@@ -32,6 +32,8 @@ public class TransferLoopbackTest {
         final HashSet<Integer> skipped = new HashSet<Integer>();
         ArrayList<TransferProtocol.TransferEntry> entries;
         volatile boolean disconnectAfterFirstFinish = false;
+        long disconnectAfterBytes = 0;
+        long resumeBeginOffsetSeen = -1;
 
         FileSink(File destDir) { this.destDir = destDir; }
 
@@ -72,7 +74,24 @@ public class TransferLoopbackTest {
             return finalFile(e).exists();
         }
 
-        public OutputStream beginFile(int index, TransferProtocol.TransferEntry e, boolean skipExisting) throws IOException {
+        public long partialLength(int index, TransferProtocol.TransferEntry e) {
+            File fin = finalFile(e);
+            File tmp = new File(fin.getParentFile(), ".part-" + index);
+            return tmp.isFile() ? tmp.length() : 0;
+        }
+
+        public void hashPrefix(int index, TransferProtocol.TransferEntry e, java.security.MessageDigest md) throws IOException {
+            File fin = finalFile(e);
+            File tmp = new File(fin.getParentFile(), ".part-" + index);
+            if (!tmp.isFile()) return;
+            try (InputStream in = new BufferedInputStream(new FileInputStream(tmp), 1 << 20)) {
+                byte[] buf = new byte[1 << 20];
+                int n;
+                while ((n = in.read(buf)) > 0) md.update(buf, 0, n);
+            }
+        }
+
+        public OutputStream beginFile(int index, TransferProtocol.TransferEntry e, boolean skipExisting, long resumeOffset) throws IOException {
             if (skipExisting) {
                 skipped.add(index);
                 return new OutputStream() {
@@ -83,8 +102,28 @@ public class TransferLoopbackTest {
             File fin = finalFile(e);
             fin.getParentFile().mkdirs();
             File tmp = new File(fin.getParentFile(), ".part-" + index);
+            boolean append = resumeOffset > 0 && tmp.isFile() && tmp.length() == resumeOffset;
+            if (append) resumeBeginOffsetSeen = resumeOffset;
+            if (!append && tmp.exists()) tmp.delete();
             temps.put(index, tmp);
-            return new FileOutputStream(tmp);
+            final OutputStream underlying = new FileOutputStream(tmp, append);
+            if (disconnectAfterBytes <= 0) return underlying;
+            final long limit = disconnectAfterBytes;
+            return new OutputStream() {
+                long written = 0;
+                public void write(int b) throws IOException { write(new byte[]{(byte) b}, 0, 1); }
+                public void write(byte[] b, int off, int len) throws IOException {
+                    if (written + len > limit) {
+                        int allowed = (int) Math.max(0, limit - written);
+                        if (allowed > 0) { underlying.write(b, off, allowed); written += allowed; }
+                        underlying.flush();
+                        throw new IOException("SIMULATED_DISCONNECT");
+                    }
+                    underlying.write(b, off, len);
+                    written += len;
+                }
+                public void close() throws IOException { underlying.close(); }
+            };
         }
 
         public void finishFile(int index, TransferProtocol.TransferEntry e, byte[] sha256) throws IOException {
@@ -236,7 +275,7 @@ public class TransferLoopbackTest {
 
         // --- 2) resume: disconnect after first finished file, then reconnect ---
         File dest2 = new File(base, "dest2");
-        FileSink sink2 = new FileSink(dest2); sink2.policy = 0; sink2.disconnectAfterFirstFinish = true;
+        FileSink sink2 = new FileSink(dest2); sink2.policy = 0; sink2.disconnectAfterBytes = 1500000;
         RunResult sr2 = runOnce(src, dest2, entries, 0, new OperationControl(), null, sink2, true);
         // first attempt should fail mid-way
         boolean secondOk = false;
@@ -246,7 +285,8 @@ public class TransferLoopbackTest {
         RunResult sr2b = runOnce(src, dest2, entries, 0, new OperationControl(), null, sink2b, false);
         secondOk = sr2b.result != null && sr2b.result.completed + sr2b.result.skippedCompleted >= 4
                 && Arrays.equals(readAll(new File(dest2, "sub/b.bin")), readAll(new File(src, "sub/b.bin")));
-        check(secondOk, "resume completes all files (skippedCompleted=" + (sr2b.result == null ? -1 : sr2b.result.skippedCompleted) + ", completed=" + (sr2b.result == null ? -1 : sr2b.result.completed) + ", firstErr=" + sr2.error + ")");
+        check(secondOk, "resume completes all files (skippedCompleted=" + (sr2b.result == null ? -1 : sr2b.result.completed == 0 ? -1 : sr2b.result.skippedCompleted) + ", completed=" + (sr2b.result == null ? -1 : sr2b.result.completed) + ", firstErr=" + sr2.error + ")");
+        check(sink2b.resumeBeginOffsetSeen == 1500000, "mid-file resume appended at offset 1500000 (seen=" + sink2b.resumeBeginOffsetSeen + ")");
 
         // --- 3) pause/resume ---
         final OperationControl pctl = new OperationControl();
