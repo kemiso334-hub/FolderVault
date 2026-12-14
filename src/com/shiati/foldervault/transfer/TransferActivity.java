@@ -24,6 +24,7 @@ import android.provider.DocumentsContract;
 import android.provider.OpenableColumns;
 import android.view.Gravity;
 import android.view.View;
+import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.ImageView;
@@ -738,7 +739,11 @@ public class TransferActivity extends Activity {
                     final String[] ssidPass = new String[2];
                     boolean started = startLocalHotspot(ssidPass);
                     if (!started) {
-                        setStatus("تعذر إنشاء نقطة الاتصال على هذا الجهاز — جرّب وضع الشبكة العادية");
+                        setStatus("تعذّر إنشاء نقطة الاتصال — التبديل التلقائي للشبكة العادية...");
+                        receiving = false;
+                        runOnUiThread(new Runnable() {
+                            @Override public void run() { startReceive(); }
+                        });
                         return;
                     }
                     final String ip = findLocalIp();
@@ -784,12 +789,13 @@ public class TransferActivity extends Activity {
                     try {
                         android.net.wifi.WifiConfiguration wc = reservation.getWifiConfiguration();
                         ssidPass[0] = stripQuotes(wc.SSID);
-                        ssidPass[1] = wc.preSharedKey;
+                        ssidPass[1] = stripQuotes(wc.preSharedKey);
                     } catch (Exception ignored) {}
                     latch.countDown();
                 }
                 @Override public void onFailed(int reason) {
                     failed[0] = true;
+                    android.util.Log.e("FVTransfer", "LOHS onFailed reason=" + reason);
                     latch.countDown();
                 }
             }, new android.os.Handler(android.os.Looper.getMainLooper()));
@@ -1011,6 +1017,7 @@ public class TransferActivity extends Activity {
     // ---------- تقدم + أقفال ----------
 
     private long progressStartMs = 0;
+    private long lastServiceNotifyMs = 0;
 
     private TransferProtocol.ProgressListener progressListener() {
         return new TransferProtocol.ProgressListener() {
@@ -1035,6 +1042,11 @@ public class TransferActivity extends Activity {
                             }
                             if (file != null) sb.append("\n").append(file);
                             progressDialog.setMessage(sb.toString());
+                            long nowSvc = System.currentTimeMillis();
+                            if (nowSvc - lastServiceNotifyMs > 1000) {
+                                lastServiceNotifyMs = nowSvc;
+                                TransferService.setProgress(sb.toString());
+                            }
                         }
                     }
                 });
@@ -1071,9 +1083,7 @@ public class TransferActivity extends Activity {
                 d.setButton(DialogInterface.BUTTON_NEGATIVE, "إلغاء العملية",
                         new DialogInterface.OnClickListener() {
                             @Override public void onClick(DialogInterface dialog, int which) {
-                                opControl.cancel();
-                                closeSocketQuietly(activeSocket);
-                                if (serverSocket != null) { try { serverSocket.close(); } catch (Exception ignored) {} }
+                                cancelActiveTransfer();
                             }
                         });
                 d.setButton(DialogInterface.BUTTON_NEUTRAL, "إيقاف مؤقت", (DialogInterface.OnClickListener) null);
@@ -1108,7 +1118,20 @@ public class TransferActivity extends Activity {
         });
     }
 
+    private void cancelActiveTransfer() {
+        opControl.cancel();
+        closeSocketQuietly(activeSocket);
+        if (serverSocket != null) { try { serverSocket.close(); } catch (Exception ignored) {} }
+    }
+
     private void acquireLocks() {
+        // إبقاء الشاشة مضيئة وتشغيل خدمة أمامية حتى لا يجمّد النظام العملية
+        // عند نوم الشاشة — النقل يستمر حتى يلغيه المستخدم بنفسه.
+        try { getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON); } catch (Exception ignored) {}
+        TransferService.stopHook = new Runnable() {
+            @Override public void run() { cancelActiveTransfer(); }
+        };
+        TransferService.start(this, "نقل مباشر بين جهازين", "جارٍ تجهيز الاتصال...");
         try {
             PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
             if (pm != null) {
@@ -1131,6 +1154,9 @@ public class TransferActivity extends Activity {
     }
 
     private void releaseLocks() {
+        try { getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON); } catch (Exception ignored) {}
+        TransferService.stopHook = null;
+        TransferService.stop(this);
         try { if (wakeLock != null && wakeLock.isHeld()) wakeLock.release(); } catch (Exception ignored) {}
         try { if (wifiLock != null && wifiLock.isHeld()) wifiLock.release(); } catch (Exception ignored) {}
         wakeLock = null;
@@ -1145,6 +1171,22 @@ public class TransferActivity extends Activity {
     }
 
     private String findLocalIp() {
+        // استبعاد عناوين الشبكة الافتراضية (الراوتر) حتى نلتقط عنوان نقطة الاتصال نفسها
+        java.util.HashSet<String> activeIps = new java.util.HashSet<String>();
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (cm != null) {
+                Network active = cm.getActiveNetwork();
+                if (active != null) {
+                    android.net.LinkProperties lp = cm.getLinkProperties(active);
+                    if (lp != null) {
+                        for (android.net.LinkAddress la : lp.getLinkAddresses()) {
+                            activeIps.add(la.getAddress().getHostAddress());
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
         String best = null;
         int bestScore = -1;
         try {
@@ -1154,19 +1196,41 @@ public class TransferActivity extends Activity {
                 if (!ni.isUp() || ni.isLoopback()) continue;
                 String name = ni.getName().toLowerCase(java.util.Locale.US);
                 int score = 1;
-                if (name.contains("swlan") || name.contains("ap") || name.contains("p2p")) score = 3;
+                if (name.contains("swlan") || name.contains("ap") || name.contains("p2p")) score = 4;
                 else if (name.contains("wlan")) score = 2;
                 Enumeration<InetAddress> addrs = ni.getInetAddresses();
                 while (addrs.hasMoreElements()) {
                     InetAddress ia = addrs.nextElement();
-                    if (ia instanceof Inet4Address && !ia.isLoopbackAddress() && score > bestScore) {
-                        best = ia.getHostAddress();
-                        bestScore = score;
+                    if (!(ia instanceof Inet4Address) || ia.isLoopbackAddress()) continue;
+                    String host = ia.getHostAddress();
+                    if (host == null || activeIps.contains(host)) continue;
+                    int s2 = score;
+                    if (host.startsWith("192.168.43.") || host.startsWith("192.168.49.")
+                            || host.startsWith("192.168.4.") || host.startsWith("172.20.10.")) s2 += 2;
+                    if (s2 > bestScore) {
+                        best = host;
+                        bestScore = s2;
                     }
                 }
             }
         } catch (Exception ignored) {}
-        return best != null ? best : "127.0.0.1";
+        if (best != null) {
+            android.util.Log.i("FVTransfer", "chosenIp=" + best);
+            return best;
+        }
+        try {
+            Enumeration<NetworkInterface> ifs2 = NetworkInterface.getNetworkInterfaces();
+            while (ifs2.hasMoreElements()) {
+                NetworkInterface ni = ifs2.nextElement();
+                if (!ni.isUp() || ni.isLoopback()) continue;
+                Enumeration<InetAddress> addrs = ni.getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    InetAddress ia = addrs.nextElement();
+                    if (ia instanceof Inet4Address && !ia.isLoopbackAddress()) return ia.getHostAddress();
+                }
+            }
+        } catch (Exception ignored) {}
+        return "127.0.0.1";
     }
 
     @Override
